@@ -36,7 +36,7 @@ pub mod sockets {
 
 /// How long to keep retrying the initial connect while the app starts up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(150);
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -245,7 +245,7 @@ async fn ensure_app_installed(
 /// and treat silence or EOF as "not up yet".
 async fn connect_once_listening(port: u16) -> Result<TcpStream> {
     /// How long to give the peer to say something before assuming it is a phantom.
-    const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     let mut attempts = 0u32;

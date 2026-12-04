@@ -169,10 +169,16 @@ echo
 
 # ---------------------------------------------------------------- encoders
 bold "5. Encoders"
-for e in x264enc openh264enc; do
-  if gst-inspect-1.0 "$e" &>/dev/null; then ok "$e available"; else warn "$e not available"; fi
+any_enc=0
+for e in vah264enc vah264lpenc x264enc openh264enc; do
+  if gst-inspect-1.0 "$e" &>/dev/null; then
+    ok "$e available"
+    any_enc=1
+  else
+    warn "$e not available"
+  fi
 done
-if ! gst-inspect-1.0 x264enc &>/dev/null && ! gst-inspect-1.0 openh264enc &>/dev/null; then
+if ((any_enc == 0)); then
   bad "no usable H.264 encoder -- extraspace cannot stream without one"
 fi
 echo

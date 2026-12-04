@@ -14,10 +14,15 @@ use config::Config;
 use window::APP_ID;
 
 fn main() -> glib::ExitCode {
+    let default_filter = if cfg!(debug_assertions) {
+        "info,xs_core=debug,xs_mutter=debug"
+    } else {
+        "info"
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,xs_core=debug,xs_mutter=debug".into()),
+                .unwrap_or_else(|_| default_filter.into()),
         )
         .init();
 
@@ -54,7 +59,7 @@ fn session_config(config: &Config) -> xs_core::SessionConfig {
 
 /// Must match `versionCode` in `android/app/build.gradle.kts`; the host pushes a
 /// new APK whenever the tablet has an older one.
-const APK_VERSION: u32 = 1;
+const APK_VERSION: u32 = 4;
 
 /// Finds the companion APK.
 ///

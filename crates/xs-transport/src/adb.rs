@@ -189,8 +189,29 @@ impl Adb {
         info!(apk = %path, "installing companion app");
         // -r replace, -g grant runtime permissions (camera), -d allow downgrade
         // so a dev build can replace a newer store build.
-        self.run_on(serial, &["install", "-r", "-g", "-d", &path])
-            .await?;
+        if let Err(err) = self
+            .run_on(serial, &["install", "-r", "-g", "-d", &path])
+            .await
+        {
+            let incompatible = matches!(
+                &err,
+                Error::CommandFailed { stderr, .. }
+                    if stderr.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")
+            );
+            if incompatible {
+                // Debug-signed builds from different machines (e.g. CI release vs
+                // local Gradle build) have different debug keystores; the companion
+                // app holds no user state, so a clean reinstall is safe.
+                info!("existing APK has a different debug signature; reinstalling cleanly");
+                let _ = self
+                    .run_on(serial, &["uninstall", "io.github.tymonoman.extraspace"])
+                    .await;
+                self.run_on(serial, &["install", "-r", "-g", "-d", &path])
+                    .await?;
+            } else {
+                return Err(err);
+            }
+        }
         info!("companion app installed");
         Ok(())
     }

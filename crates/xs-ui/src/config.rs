@@ -32,8 +32,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            // 1x is unreadable on a 10.4" panel; 1.5x is the sweet spot.
-            scale: 1.5,
+            // 1x matches the virtual monitor directly to the tablet's native panel size.
+            scale: 1.0,
             mode: "extend".into(),
             mirror_source: None,
             framerate: 60,
@@ -128,7 +128,7 @@ pub fn scale_index(scale: f64) -> u32 {
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|(i, _)| i as u32)
-        .unwrap_or(2)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn defaults_are_sane() {
         let c = Config::default();
-        assert!(c.scale >= 1.0 && c.scale <= 3.0);
+        assert_eq!(c.scale, 1.0);
         assert!(c.bounds().min_kbps < c.bounds().max_kbps);
         assert_eq!(c.display_mode(), DisplayMode::Extend);
     }

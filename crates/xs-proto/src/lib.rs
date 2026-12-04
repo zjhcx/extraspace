@@ -66,6 +66,10 @@ pub mod flags {
     pub const KEYFRAME: u16 = 1 << 0;
     /// Payload is codec configuration (SPS/PPS), not a displayable frame.
     pub const CODEC_CONFIG: u16 = 1 << 1;
+    /// Frame carries rolling intra-refresh macroblocks.
+    pub const INTRA_REFRESH: u16 = 1 << 2;
+    /// One or more preceding frames were dropped before transmission.
+    pub const DISCONTINUITY: u16 = 1 << 3;
 }
 
 /// Message kinds on [`Channel::Control`]. Payload is JSON -- these are rare and
@@ -86,6 +90,10 @@ pub enum ControlKind {
     Pong = 5,
     /// Either direction: fatal error, connection is about to close.
     Error = 6,
+    /// Device -> host: Reference Frame Invalidation (RFI). Sent immediately when a
+    /// reference frame is lost, overwritten, or undecodable so the host emits an
+    /// urgent IDR / intra refresh (`pts_us` carries the last good PTS).
+    Rfi = 7,
 }
 
 impl ControlKind {
@@ -98,6 +106,7 @@ impl ControlKind {
             4 => Self::Ping,
             5 => Self::Pong,
             6 => Self::Error,
+            7 => Self::Rfi,
             _ => return None,
         })
     }

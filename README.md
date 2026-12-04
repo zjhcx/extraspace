@@ -216,14 +216,15 @@ the rest of the time.
 
 ### About scale
 
-A 10.4" tablet at its native 2000×1200 renders GNOME at a size that is technically
-correct and practically unreadable. Extraspace handles this by creating the
-virtual monitor *smaller* than the panel and letting the tablet upscale:
+By default (`1×`), Extraspace creates the virtual monitor at the exact pixel
+resolution reported by your tablet's panel. If text feels too small on a compact
+high-DPI screen, choosing a higher scale creates a smaller virtual monitor and
+lets the tablet upscale it:
 
-| Scale | Monitor created | Result |
+| Scale | Monitor created (on 2000×1200) | Result |
 |---|---|---|
-| 1× | 2000 × 1200 | Pin-sharp, very small text |
-| **1.5×** (default) | 1332 × 800 | Comfortable — the sweet spot |
+| **1×** (default) | 2000 × 1200 | Native 1:1 panel resolution, pin-sharp |
+| 1.5× | 1332 × 800 | Larger UI, slightly softer |
 | 2× | 1000 × 600 | Large text, noticeably soft |
 
 Higher scale also costs less bandwidth, because there are fewer pixels to encode.

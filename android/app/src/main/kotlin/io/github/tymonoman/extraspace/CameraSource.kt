@@ -124,6 +124,7 @@ class CameraSource(
 
     private fun drainEncoder() {
         val info = MediaCodec.BufferInfo()
+        var scratch = ByteArray(256 * 1024)
         while (running) {
             val mc = encoder ?: break
             try {
@@ -131,12 +132,14 @@ class CameraSource(
                 if (index < 0) continue
                 val buffer = mc.getOutputBuffer(index)
                 if (buffer != null && info.size > 0) {
-                    val data = ByteArray(info.size)
+                    if (info.size > scratch.size) {
+                        scratch = ByteArray(info.size.coerceAtLeast(scratch.size * 2))
+                    }
                     buffer.position(info.offset)
-                    buffer.get(data, 0, info.size)
+                    buffer.get(scratch, 0, info.size)
                     val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                     val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                    onFrame(data, info.size, info.presentationTimeUs, isConfig, isKey)
+                    onFrame(scratch, info.size, info.presentationTimeUs, isConfig, isKey)
                 }
                 mc.releaseOutputBuffer(index, false)
             } catch (e: IllegalStateException) {

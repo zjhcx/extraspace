@@ -1,22 +1,23 @@
 //! Capture from a mutter screen-cast PipeWire node, encode to H.264.
 //!
-//! The pipeline is deliberately boring:
+//! With `gst-plugin-va` hardware encoding:
 //!
 //! ```text
-//! pipewiresrc -> videorate -> videoconvert -> <encoder> -> h264parse -> appsink
+//! pipewiresrc -> videorate -> vapostproc (VAMemory NV12) -> vah264enc -> h264parse -> appsink
 //! ```
 //!
-//! `videorate` caps the stream at the configured rate; it does **not** pad it up
-//! to that rate. Mutter only emits a frame when something on the monitor actually
-//! changes, so a still desktop measures around 11 fps rather than 60. That is
-//! correct and desirable -- an idle screen costs almost no bandwidth -- but it
-//! means frame-count-based reasoning is unreliable: see the keyframe note below.
+//! With software encoding (`x264enc` / `openh264enc`):
 //!
-//! Encoded frames leave through a bounded channel. If the transport cannot keep
-//! up, frames are dropped here rather than allowed to accumulate -- for a live
-//! display, a stale frame has no value.
+//! ```text
+//! pipewiresrc -> videorate -> videoconvert -> videoscale (I420) -> <encoder> -> h264parse -> appsink
+//! ```
+//!
+//! Keyframes have their SPS VUI rewritten in flight via [`sps`] so `max_num_reorder_frames = 0`
+//! and `max_dec_frame_buffering = 1`, enabling zero-reorder-buffer output on Android
+//! `MediaCodec` decoders even when `KEY_LOW_LATENCY` is unsupported. Non-SPS frames
+//! pass out of `appsink` zero-copy via `Bytes::from_owner`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -27,11 +28,21 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 mod encoder;
+mod sps;
 pub use encoder::Encoder;
 
-/// Encoded frames buffered before we start dropping. Small on purpose: latency
-/// matters far more than completeness for a live display.
-const FRAME_QUEUE_DEPTH: usize = 4;
+/// Shallow queue on purpose: combined with client-side latest-frame overwrite and
+/// RFI recovery, stale frames are discarded before ever entering the USB socket.
+const FRAME_QUEUE_DEPTH: usize = 2;
+
+/// Zero-copy wrapper turning a readable GStreamer buffer mapping into [`Bytes`].
+struct MappedGstBuffer(gst::MappedBuffer<gst::buffer::Readable>);
+
+impl AsRef<[u8]> for MappedGstBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -39,8 +50,8 @@ pub enum Error {
     Init(#[from] gst::glib::Error),
 
     #[error(
-        "no usable H.264 encoder found. Install gstreamer1-plugins-ugly (for x264enc) \
-         or gstreamer1-plugin-openh264."
+        "no usable H.264 encoder found. Install gstreamer1-plugins-bad-free (for vah264enc), \
+         gstreamer1-plugins-ugly (for x264enc), or gstreamer1-plugin-openh264."
     )]
     NoEncoder,
 
@@ -62,6 +73,13 @@ pub struct VideoConfig {
     pub height: u32,
     pub framerate: u32,
     pub bitrate_kbps: u32,
+    /// Constrain `pipewiresrc` negotiation to `width` × `height`.
+    ///
+    /// Needed for virtual monitors on GNOME 46–49, where mutter's `RecordVirtual`
+    /// sizes the virtual output from the PipeWire consumer's caps rather than D-Bus
+    /// `modes`. Set to `false` when mirroring an existing physical monitor so its
+    /// native mode can be captured and scaled downstream.
+    pub pin_source_size: bool,
 }
 
 impl Default for VideoConfig {
@@ -71,6 +89,7 @@ impl Default for VideoConfig {
             height: 1080,
             framerate: 60,
             bitrate_kbps: 15_000,
+            pin_source_size: true,
         }
     }
 }
@@ -81,6 +100,9 @@ pub struct EncodedFrame {
     pub data: Bytes,
     pub pts_us: u64,
     pub keyframe: bool,
+    /// Set when one or more preceding encoded frames were dropped on the host
+    /// before reaching the transport, signalling broken P-frame references.
+    pub discontinuity: bool,
 }
 
 /// Counters for the UI's statistics panel and the adaptive controller.
@@ -143,26 +165,59 @@ impl VideoPipeline {
                 element: "pipewiresrc",
             })?;
 
-        let rate = make("videorate")?;
+        // Emit up to 100 ms (~5 tiny P-skip frames) when damage stops so legacy
+        // OMX decoders without `KEY_LOW_LATENCY` flush the final cursor/typing
+        // frame onto the panel, then go completely silent while idle.
+        let rate = gst::ElementFactory::make("videorate")
+            .property("skip-to-first", true)
+            .property("max-duplication-time", 100_000_000u64)
+            .build()
+            .map_err(|_| Error::ElementMissing {
+                element: "videorate",
+            })?;
 
-        let rate_caps = caps_filter(
-            gst::Caps::builder("video/x-raw")
-                .field("framerate", gst::Fraction::new(config.framerate as i32, 1))
-                .build(),
-        )?;
+        // Deliberately keep `video/x-raw` (SystemMemory) here rather than
+        // `any_features()`: on Mesa radeonsi drivers, mutter's PipeWire stream
+        // negotiates `memory:DMABuf` `AR24` with a tiled modifier that
+        // `vapostproc` advertises but `vaCreateSurfaces` then rejects at runtime. SystemMemory `BGRx` from PipeWire uploads cleanly into
+        // `vapostproc` -> `memory:VAMemory` NV12 -> `vah264enc`.
+        let mut rate_caps_builder = gst::Caps::builder("video/x-raw")
+            .field("framerate", gst::Fraction::new(config.framerate as i32, 1));
+        if config.pin_source_size {
+            rate_caps_builder = rate_caps_builder
+                .field("width", config.width as i32)
+                .field("height", config.height as i32);
+        }
+        let rate_caps = caps_filter(rate_caps_builder.build())?;
 
-        let convert = make("videoconvert")?;
-        let convert_caps = caps_filter(
-            gst::Caps::builder("video/x-raw")
-                .field("format", "I420")
-                .build(),
-        )?;
+        let use_vapostproc = encoder.is_va() && gst::ElementFactory::find("vapostproc").is_some();
 
         let encoder_element = encoder.build(config.bitrate_kbps, config.framerate)?;
 
+        // Force Constrained Baseline (`profile_idc = 66`) whenever the encoder
+        // supports it (all four supported encoders do): legacy OMX decoders such
+        // as `OMX.MTK.VIDEO.DECODER.AVC` hold a 5-frame DPB reorder queue on High
+        // profile even when VUI `max_num_reorder_frames = 0`, whereas Baseline
+        // triggers their zero-reorder hardware fast path (`queue = 0`).
+        let supports_cb = encoder_element
+            .static_pad("src")
+            .map(|p| {
+                let cb = gst::Caps::builder("video/x-h264")
+                    .field("profile", "constrained-baseline")
+                    .build();
+                p.query_caps(Some(&cb)).is_any() || !p.query_caps(Some(&cb)).is_empty()
+            })
+            .unwrap_or(false);
+        let profile_caps = caps_filter(if supports_cb {
+            gst::Caps::builder("video/x-h264")
+                .field("profile", "constrained-baseline")
+                .build()
+        } else {
+            gst::Caps::builder("video/x-h264").build()
+        })?;
+
         let parse = gst::ElementFactory::make("h264parse")
-            // Repeat SPS/PPS on every keyframe: the tablet may attach late or
-            // reconnect, and without inline headers its decoder cannot start.
+            // Repeat SPS/PPS on every keyframe / RFI recovery point.
             .property("config-interval", -1i32)
             .build()
             .map_err(|_| Error::ElementMissing {
@@ -178,55 +233,143 @@ impl VideoPipeline {
 
         let appsink = AppSink::builder()
             .name("frames")
-            .max_buffers(FRAME_QUEUE_DEPTH as u32)
+            .max_buffers(1)
             .drop(true)
             // Push frames out as fast as they are encoded; do not pace to the clock.
             .sync(false)
             .build();
 
-        let elements = [
-            &src,
-            &rate,
-            &rate_caps,
-            &convert,
-            &convert_caps,
-            &encoder_element,
-            &parse,
-            &parse_caps,
-            appsink.upcast_ref(),
-        ];
-        pipeline.add_many(elements)?;
-        gst::Element::link_many(elements)?;
+        if use_vapostproc {
+            let postproc = gst::ElementFactory::make("vapostproc")
+                .property("add-borders", true)
+                .property("qos", false)
+                .property_from_str("scale-method", "fast")
+                .build()
+                .map_err(|_| Error::ElementMissing {
+                    element: "vapostproc",
+                })?;
+            let convert_caps = caps_filter(
+                gst::Caps::builder_full()
+                    .structure_with_features(
+                        gst::Structure::builder("video/x-raw")
+                            .field("format", encoder.input_format())
+                            .field("width", config.width as i32)
+                            .field("height", config.height as i32)
+                            .build(),
+                        gst::CapsFeatures::new(["memory:VAMemory"]),
+                    )
+                    .build(),
+            )?;
+
+            let elements = [
+                &src,
+                &rate,
+                &rate_caps,
+                &postproc,
+                &convert_caps,
+                &encoder_element,
+                &profile_caps,
+                &parse,
+                &parse_caps,
+                appsink.upcast_ref(),
+            ];
+            pipeline.add_many(elements)?;
+            gst::Element::link_many(elements)?;
+        } else {
+            let convert = make("videoconvert")?;
+            let scale = gst::ElementFactory::make("videoscale")
+                .property("add-borders", true)
+                .build()
+                .map_err(|_| Error::ElementMissing {
+                    element: "videoscale",
+                })?;
+            let convert_caps = caps_filter(
+                gst::Caps::builder("video/x-raw")
+                    .field("format", encoder.input_format())
+                    .field("width", config.width as i32)
+                    .field("height", config.height as i32)
+                    .build(),
+            )?;
+
+            let elements = [
+                &src,
+                &rate,
+                &rate_caps,
+                &convert,
+                &scale,
+                &convert_caps,
+                &encoder_element,
+                &profile_caps,
+                &parse,
+                &parse_caps,
+                appsink.upcast_ref(),
+            ];
+            pipeline.add_many(elements)?;
+            gst::Element::link_many(elements)?;
+        }
 
         let (tx, rx) = mpsc::channel(FRAME_QUEUE_DEPTH);
         let sink_stats = Arc::clone(&stats);
+        let pending_discontinuity = Arc::new(AtomicBool::new(false));
+        let sink_encoder_weak = encoder_element.downgrade();
 
         appsink.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
-                    let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+                    let buffer = sample.buffer_owned().ok_or(gst::FlowError::Error)?;
 
                     let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                     let pts_us = buffer.pts().map(|t| t.useconds()).unwrap_or(0);
+                    let mapped = buffer
+                        .into_mapped_buffer_readable()
+                        .map_err(|_| gst::FlowError::Error)?;
+                    let byte_len = mapped.len() as u64;
+
+                    // Rewrite SPS VUI on keyframes (or any AU containing an SPS) to
+                    // enforce max_num_reorder_frames = 0 and max_dec_frame_buffering = 1;
+                    // otherwise hand the mapped GStreamer buffer straight to Tokio
+                    // with zero heap copies.
+                    let data = if keyframe {
+                        sps::rewrite_annexb_sps_zero_reorder(mapped.as_slice())
+                            .unwrap_or_else(|| Bytes::from_owner(MappedGstBuffer(mapped)))
+                    } else {
+                        Bytes::from_owner(MappedGstBuffer(mapped))
+                    };
+
+                    let discontinuity = if keyframe {
+                        // An IDR frame restores reference integrity on its own.
+                        pending_discontinuity.store(false, Ordering::Relaxed);
+                        false
+                    } else {
+                        pending_discontinuity.swap(false, Ordering::Relaxed)
+                    };
+
                     let frame = EncodedFrame {
-                        data: Bytes::copy_from_slice(map.as_slice()),
+                        data,
                         pts_us,
                         keyframe,
+                        discontinuity,
                     };
 
                     sink_stats
                         .bytes_encoded
-                        .fetch_add(map.len() as u64, Ordering::Relaxed);
+                        .fetch_add(byte_len, Ordering::Relaxed);
                     match tx.try_send(frame) {
                         Ok(()) => {
                             sink_stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            // Transport is behind. Dropping now keeps latency bounded;
-                            // the adaptive controller sees this and lowers bitrate.
+                        Err(mpsc::error::TrySendError::Full(dropped_frame)) => {
+                            // Transport is behind: drop now to bound latency, mark
+                            // reference discontinuity, and ask the encoder for an
+                            // immediate recovery keyframe.
                             sink_stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                            if dropped_frame.discontinuity || !dropped_frame.keyframe {
+                                pending_discontinuity.store(true, Ordering::Relaxed);
+                            }
+                            if let Some(enc) = sink_encoder_weak.upgrade() {
+                                send_force_keyframe(&enc);
+                            }
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
                             return Err(gst::FlowError::Eos);
@@ -240,6 +383,7 @@ impl VideoPipeline {
         info!(
             node_id,
             encoder = encoder.element_name(),
+            vapostproc = use_vapostproc,
             width = config.width,
             height = config.height,
             framerate = config.framerate,
@@ -279,16 +423,10 @@ impl VideoPipeline {
         debug!(kbps, "bitrate updated");
     }
 
-    /// Asks the encoder for an immediate keyframe, with headers. Used when the
-    /// tablet reconnects or reports it cannot decode.
+    /// Asks the encoder for an immediate IDR keyframe with SPS/PPS headers. Used
+    /// on initial connect and whenever the tablet sends an RFI message.
     pub fn request_keyframe(&self) {
-        let structure = gst::Structure::builder("GstForceKeyUnit")
-            .field("all-headers", true)
-            .build();
-        if !self
-            .encoder_element
-            .send_event(gst::event::CustomUpstream::new(structure))
-        {
+        if !send_force_keyframe(&self.encoder_element) {
             debug!("encoder did not accept the force-keyframe request");
         }
     }
@@ -335,6 +473,18 @@ impl VideoPipeline {
             }
         });
     }
+}
+
+fn send_force_keyframe(encoder_element: &gst::Element) -> bool {
+    let structure = gst::Structure::builder("GstForceKeyUnit")
+        .field("all-headers", true)
+        .build();
+    if let Some(src_pad) = encoder_element.static_pad("src") {
+        if src_pad.send_event(gst::event::CustomUpstream::new(structure.clone())) {
+            return true;
+        }
+    }
+    encoder_element.send_event(gst::event::CustomUpstream::new(structure))
 }
 
 impl Drop for VideoPipeline {

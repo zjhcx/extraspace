@@ -26,10 +26,15 @@ use xs_transport::{FrameReader, FrameWriter, Transport, TransportHandle};
 use xs_video::{VideoConfig as PipelineConfig, VideoPipeline};
 
 use crate::adaptive::{AdaptiveController, BitrateBounds, HealthSample};
-use crate::{Command, Event, FpsCounter, State, Stats};
+use crate::{Command, Event, State, Stats};
 
 /// How often we probe round-trip latency.
 const PING_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Minimum spacing between RFI-triggered forced IDR frames so a burst of
+/// overwritten/dropped P-frames produces a single clean recovery IDR rather than
+/// an IDR storm.
+const MIN_RFI_INTERVAL: Duration = Duration::from_millis(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayMode {
@@ -59,12 +64,12 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             mode: DisplayMode::Extend,
-            scale: 1.5,
+            scale: 1.0,
             framerate: 60,
             bounds: BitrateBounds::default(),
             mirror_source: None,
             apk_path: None,
-            apk_version: 1,
+            apk_version: 4,
             camera_enabled: false,
             camera_id: "0".into(),
         }
@@ -106,6 +111,8 @@ struct Active {
     encoder_name: String,
     width: u32,
     height: u32,
+    panel_width: u32,
+    panel_height: u32,
 }
 
 impl Active {
@@ -114,6 +121,8 @@ impl Active {
             device: self.device_name.clone(),
             width: self.width,
             height: self.height,
+            panel_width: self.panel_width,
+            panel_height: self.panel_height,
             encoder: self.encoder_name.clone(),
         }
     }
@@ -304,6 +313,7 @@ async fn connect(
 
     step("Starting the video pipeline…");
     let start_kbps = starting_bitrate(width, height, config.framerate, config.bounds);
+    let pin_source_size = matches!(mutter.config().source, CaptureSource::Virtual);
     let (pipeline, mut frames) = VideoPipeline::new(
         mutter.node_id(),
         PipelineConfig {
@@ -311,6 +321,7 @@ async fn connect(
             height,
             framerate: config.framerate,
             bitrate_kbps: start_kbps,
+            pin_source_size,
         },
     )?;
     let encoder_name = pipeline.encoder().human_name().to_string();
@@ -360,8 +371,28 @@ async fn connect(
     // --- video out -------------------------------------------------------
     let mut video_writer = FrameWriter::new(video);
     tasks.push(tokio::spawn(async move {
-        while let Some(frame) = frames.recv().await {
-            let flag = if frame.keyframe { flags::KEYFRAME } else { 0 };
+        while let Some(mut frame) = frames.recv().await {
+            // Host-side latest-frame overwrite when transport briefly stalls: if a
+            // newer frame is already queued, coalesce to the latest while preserving
+            // DISCONTINUITY unless the latest frame is itself an IDR keyframe.
+            let mut skipped_non_key = false;
+            while let Ok(newer) = frames.try_recv() {
+                if !frame.keyframe || frame.discontinuity {
+                    skipped_non_key = true;
+                }
+                frame = newer;
+                if frame.keyframe {
+                    skipped_non_key = false;
+                }
+            }
+
+            let mut flag = 0u16;
+            if frame.keyframe {
+                flag |= flags::KEYFRAME;
+            }
+            if frame.discontinuity || skipped_non_key {
+                flag |= flags::DISCONTINUITY;
+            }
             if let Err(e) = video_writer
                 .write_frame(Channel::VideoDown, 0, flag, frame.pts_us, &frame.data)
                 .await
@@ -392,20 +423,60 @@ async fn connect(
         }));
     }
 
-    // --- control in: touch, stats and pongs ------------------------------
+    // --- touch injection: coalesces back-to-back motion per finger -------
+    let (touch_tx, mut touch_rx) = mpsc::unbounded_channel::<TouchEvent>();
+    {
+        let mutter = Arc::clone(&mutter);
+        tasks.push(tokio::spawn(async move {
+            let mut batch: Vec<TouchEvent> = Vec::with_capacity(16);
+            while let Some(first) = touch_rx.recv().await {
+                batch.clear();
+                push_coalesced_touch(&mut batch, first);
+                while let Ok(next) = touch_rx.try_recv() {
+                    push_coalesced_touch(&mut batch, next);
+                }
+
+                for touch in batch.drain(..) {
+                    if !matches!(touch.action, TouchAction::Motion) {
+                        debug!(
+                            action = ?touch.action,
+                            slot = touch.slot,
+                            x = touch.x,
+                            y = touch.y,
+                            "touch"
+                        );
+                    }
+                    let result = match touch.action {
+                        TouchAction::Down => mutter.touch_down(touch.slot, touch.x, touch.y).await,
+                        TouchAction::Motion => {
+                            mutter.touch_motion(touch.slot, touch.x, touch.y).await
+                        }
+                        TouchAction::Up => mutter.touch_up(touch.slot).await,
+                    };
+                    if let Err(e) = result {
+                        warn!(error = %e, "touch injection failed");
+                    }
+                }
+            }
+        }));
+    }
+
+    // --- control in: touch dispatch, RFI, stats and pongs ----------------
     {
         let events = events.clone();
-        let mutter = Arc::clone(&mutter);
+        let pipeline_for_rfi = Arc::clone(&pipeline);
         let stats_source = Arc::clone(pipeline.stats());
         let controller = Arc::clone(&controller);
         let rtt_us = Arc::clone(&rtt_us);
         let bitrate_tx = bitrate_tx.clone();
 
         tasks.push(tokio::spawn(async move {
-            let mut fps = FpsCounter::new();
+            let mut last_encoded = 0u64;
             let mut last_dropped = 0u64;
             let mut last_bytes = 0u64;
+            let mut smoothed_fps = 0.0f64;
             let mut last_sample_at = Instant::now();
+            let mut last_rfi_at: Option<Instant> = None;
 
             loop {
                 let frame = match control_reader.read_frame().await {
@@ -422,30 +493,7 @@ async fn connect(
                             warn!("malformed touch event");
                             continue;
                         };
-                        // Log the ends of a gesture but not the motion between:
-                        // motion arrives at up to 120 Hz per finger and would
-                        // drown out everything else.
-                        if !matches!(touch.action, TouchAction::Motion) {
-                            debug!(
-                                action = ?touch.action,
-                                slot = touch.slot,
-                                x = touch.x,
-                                y = touch.y,
-                                "touch"
-                            );
-                        }
-                        let result = match touch.action {
-                            TouchAction::Down => {
-                                mutter.touch_down(touch.slot, touch.x, touch.y).await
-                            }
-                            TouchAction::Motion => {
-                                mutter.touch_motion(touch.slot, touch.x, touch.y).await
-                            }
-                            TouchAction::Up => mutter.touch_up(touch.slot).await,
-                        };
-                        if let Err(e) = result {
-                            warn!(error = %e, "touch injection failed");
-                        }
+                        let _ = touch_tx.send(touch);
                     }
 
                     Channel::Control if frame.header.kind == ControlKind::Pong as u8 => {
@@ -453,6 +501,18 @@ async fn connect(
                         // true round trip and needs no clock synchronisation.
                         let elapsed = monotonic_us().saturating_sub(frame.header.pts_us);
                         rtt_us.store(elapsed, Ordering::Relaxed);
+                    }
+
+                    Channel::Control if frame.header.kind == ControlKind::Rfi as u8 => {
+                        let now = Instant::now();
+                        if last_rfi_at.is_none_or(|t| now.duration_since(t) >= MIN_RFI_INTERVAL) {
+                            last_rfi_at = Some(now);
+                            debug!(
+                                last_good_pts_us = frame.header.pts_us,
+                                "RFI received from tablet; requesting immediate IDR"
+                            );
+                            pipeline_for_rfi.request_keyframe();
+                        }
                     }
 
                     Channel::Control if frame.header.kind == ControlKind::Stats as u8 => {
@@ -463,10 +523,17 @@ async fn connect(
 
                         let now = Instant::now();
                         let (encoded, dropped, bytes) = stats_source.snapshot();
-                        fps.tick(now);
 
                         let elapsed = now.duration_since(last_sample_at).as_secs_f64().max(0.001);
                         last_sample_at = now;
+
+                        let inst_fps = encoded.saturating_sub(last_encoded) as f64 / elapsed;
+                        last_encoded = encoded;
+                        smoothed_fps = if smoothed_fps == 0.0 {
+                            inst_fps
+                        } else {
+                            smoothed_fps * 0.4 + inst_fps * 0.6
+                        };
 
                         let total_dropped = dropped + device.frames_dropped;
                         let rtt = Duration::from_micros(rtt_us.load(Ordering::Relaxed));
@@ -477,9 +544,13 @@ async fn connect(
                         };
                         last_dropped = total_dropped;
 
-                        // Log the inputs, not just the decision: when the bitrate
-                        // walks somewhere surprising, the only useful question is
-                        // which of the three signals drove it.
+                        if sample.dropped_delta > 0
+                            && last_rfi_at.is_none_or(|t| now.duration_since(t) >= MIN_RFI_INTERVAL)
+                        {
+                            last_rfi_at = Some(now);
+                            pipeline_for_rfi.request_keyframe();
+                        }
+
                         debug!(
                             queue = sample.decode_queue_depth,
                             drops = sample.dropped_delta,
@@ -495,8 +566,6 @@ async fn connect(
                             let _ = bitrate_tx.send(new_kbps);
                         }
 
-                        // Bitrate measured from bytes actually produced, not the
-                        // number we asked the encoder for.
                         let bitrate_kbps = ((bytes.saturating_sub(last_bytes)) as f64 * 8.0
                             / 1000.0
                             / elapsed) as u32;
@@ -504,7 +573,7 @@ async fn connect(
 
                         let _ = events.send(Event::Stats(Stats {
                             bitrate_kbps,
-                            fps: fps.fps(),
+                            fps: smoothed_fps,
                             latency_ms: rtt.as_secs_f64() * 1000.0,
                             frames_encoded: encoded,
                             frames_dropped: total_dropped,
@@ -578,6 +647,8 @@ async fn connect(
         encoder_name,
         width,
         height,
+        panel_width: hello.width,
+        panel_height: hello.height,
     })
 }
 
@@ -629,6 +700,21 @@ async fn send_camera_control(
         )
         .await?;
     Ok(())
+}
+
+/// Coalesces consecutive `Motion` events for the same finger slot when the
+/// compositor has not yet consumed the previous one, while keeping every `Down`
+/// and `Up` transition in exact order.
+fn push_coalesced_touch(batch: &mut Vec<TouchEvent>, incoming: TouchEvent) {
+    if matches!(incoming.action, TouchAction::Motion) {
+        if let Some(prev) = batch.iter_mut().rev().find(|e| e.slot == incoming.slot) {
+            if matches!(prev.action, TouchAction::Motion) {
+                *prev = incoming;
+                return;
+            }
+        }
+    }
+    batch.push(incoming);
 }
 
 /// Microseconds since an arbitrary fixed point. Only differences are meaningful,
@@ -701,6 +787,62 @@ mod tests {
         assert_eq!(starting_bitrate(640, 480, 30, bounds), bounds.min_kbps);
         // A huge one must not exceed the ceiling.
         assert_eq!(starting_bitrate(3840, 2160, 60, bounds), bounds.max_kbps);
+    }
+
+    #[test]
+    fn touch_motion_coalescing_keeps_latest_position_and_exact_transitions() {
+        let mut batch = Vec::new();
+        push_coalesced_touch(
+            &mut batch,
+            TouchEvent {
+                action: TouchAction::Down,
+                slot: 0,
+                x: 10.0,
+                y: 20.0,
+            },
+        );
+        push_coalesced_touch(
+            &mut batch,
+            TouchEvent {
+                action: TouchAction::Motion,
+                slot: 0,
+                x: 15.0,
+                y: 25.0,
+            },
+        );
+        push_coalesced_touch(
+            &mut batch,
+            TouchEvent {
+                action: TouchAction::Motion,
+                slot: 1,
+                x: 100.0,
+                y: 200.0,
+            },
+        );
+        push_coalesced_touch(
+            &mut batch,
+            TouchEvent {
+                action: TouchAction::Motion,
+                slot: 0,
+                x: 30.0,
+                y: 40.0,
+            },
+        );
+        push_coalesced_touch(
+            &mut batch,
+            TouchEvent {
+                action: TouchAction::Up,
+                slot: 0,
+                x: 30.0,
+                y: 40.0,
+            },
+        );
+
+        assert_eq!(batch.len(), 4);
+        assert_eq!(batch[0].action, TouchAction::Down);
+        assert_eq!((batch[1].slot, batch[1].x, batch[1].y), (0, 30.0, 40.0));
+        assert_eq!((batch[2].slot, batch[2].x, batch[2].y), (1, 100.0, 200.0));
+        assert_eq!(batch[3].action, TouchAction::Up);
     }
 
     #[test]

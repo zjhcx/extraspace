@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.tymonoman.extraspace"
         // The host refuses to talk to a mismatched app, so this is the number it
         // compares against when deciding whether to push a new APK.
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 4
+        versionName = "0.1.3"
         // MediaFormat.KEY_LOW_LATENCY needs 30; below that the decoder buffers
         // several frames and the whole latency budget is gone.
         minSdk = 30

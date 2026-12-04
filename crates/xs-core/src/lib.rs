@@ -7,6 +7,7 @@
 //! test or a future CLI without a window.
 
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, mpsc};
@@ -58,6 +59,8 @@ pub enum State {
         device: String,
         width: u32,
         height: u32,
+        panel_width: u32,
+        panel_height: u32,
         encoder: String,
     },
     /// Stopped because of an error. Carries something the user can act on.
@@ -149,11 +152,13 @@ pub fn format_bitrate(kbps: u32) -> String {
 }
 
 /// Tracks frames-per-second over a short sliding window.
+#[cfg(test)]
 pub(crate) struct FpsCounter {
     window: Duration,
     ticks: Vec<Instant>,
 }
 
+#[cfg(test)]
 impl FpsCounter {
     pub fn new() -> Self {
         Self {

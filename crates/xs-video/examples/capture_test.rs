@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use xs_mutter::{CaptureSource, CursorMode, DisplayConfig};
 use xs_video::{VideoConfig, VideoPipeline};
 
-const WIDTH: u32 = 1332;
-const HEIGHT: u32 = 800;
+const WIDTH: u32 = 2000;
+const HEIGHT: u32 = 1200;
 const FRAMERATE: u32 = 60;
 const CAPTURE_FOR: Duration = Duration::from_secs(5);
 
@@ -46,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
             height: HEIGHT,
             framerate: FRAMERATE,
             bitrate_kbps: 15_000,
+            pin_source_size: true,
         },
     )?;
     println!("  encoder: {}", pipeline.encoder().human_name());

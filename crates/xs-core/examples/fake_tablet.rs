@@ -28,10 +28,15 @@ const RUN_FOR: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let default_filter = if cfg!(debug_assertions) {
+        "info,xs_core=debug"
+    } else {
+        "info"
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,xs_core=debug".into()),
+                .unwrap_or_else(|_| default_filter.into()),
         )
         .init();
 

@@ -3,23 +3,24 @@ package io.github.tymonoman.extraspace
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
  * Owns the three abstract unix sockets the host connects to.
  *
- * The tablet listens and the host connects, rather than the other way round. That
- * ordering means the app can be launched and simply wait, and it survives the host
- * reconnecting without needing the app to be restarted.
- *
- * Each socket gets its own thread. They are almost entirely independent, and
- * keeping video off the same thread as control means a slow decode can never
- * delay a touch event.
+ * Touch and RFI writes execute on a dedicated high-priority `xs-touch` thread
+ * with pre-allocated buffers so Android's UI thread never blocks on socket I/O
+ * or allocates per-finger objects during 240 Hz gestures.
  */
 class ConnectionManager(
     private val callbacks: Callbacks,
@@ -28,8 +29,8 @@ class ConnectionManager(
     interface Callbacks {
         /** Host has sent the stream parameters; set up the decoder. */
         fun onVideoConfig(width: Int, height: Int, framerate: Int)
-        /** One access unit arrived. */
-        fun onVideoFrame(data: ByteArray, length: Int, ptsUs: Long, isConfig: Boolean)
+        /** One access unit arrived from the video socket. */
+        fun onVideoFrame(data: ByteArray, length: Int, ptsUs: Long, flags: Short)
         /** Host asked us to start or stop the camera. */
         fun onCameraControl(enabled: Boolean, cameraId: String, width: Int, height: Int, framerate: Int, bitrateKbps: Int)
         fun onConnected()
@@ -47,14 +48,29 @@ class ConnectionManager(
     @Volatile private var controlWriter: FrameWriter? = null
     @Volatile private var cameraWriter: FrameWriter? = null
 
+    private var ioThread: HandlerThread? = null
+    private var ioHandler: Handler? = null
+
+    private val touchScratch = ByteArray(TouchEvent.TOUCH_PAYLOAD_LEN)
+    private val touchScratchView = ByteBuffer.wrap(touchScratch).order(ByteOrder.LITTLE_ENDIAN)
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
         controlServer = LocalServerSocket(Protocol.Sockets.CONTROL)
         videoServer = LocalServerSocket(Protocol.Sockets.VIDEO)
         cameraServer = LocalServerSocket(Protocol.Sockets.CAMERA)
 
-        thread(name = "xs-control") { runControl() }
-        thread(name = "xs-video") { runVideo() }
+        ioThread = HandlerThread("xs-control-out", Process.THREAD_PRIORITY_DISPLAY).also { it.start() }
+        ioHandler = Handler(ioThread!!.looper)
+
+        thread(name = "xs-control") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+            runControl()
+        }
+        thread(name = "xs-video") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+            runVideo()
+        }
         thread(name = "xs-camera") { runCamera() }
         Log.i(TAG, "listening on all three sockets")
     }
@@ -95,11 +111,9 @@ class ConnectionManager(
                         )
                     }
                     Protocol.ControlKind.PING -> {
-                        // Echo the timestamp back untouched so the host can measure
-                        // a true round trip without us needing a synced clock.
                         writer.write(
                             Protocol.Channel.CONTROL, Protocol.ControlKind.PONG,
-                            0, header.ptsUs, ByteArray(0),
+                            0, header.ptsUs, EMPTY_PAYLOAD,
                         )
                     }
                     else -> Log.w(TAG, "unhandled control kind ${header.kind}")
@@ -118,7 +132,7 @@ class ConnectionManager(
             put("protocol_version", Protocol.VERSION)
             put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}")
             put("android_release", Build.VERSION.RELEASE)
-            put("width", callbacks.let { DeviceInfo.width })
+            put("width", DeviceInfo.width)
             put("height", DeviceInfo.height)
             put("density_dpi", DeviceInfo.densityDpi)
             put("refresh_rate", DeviceInfo.refreshRate)
@@ -140,36 +154,95 @@ class ConnectionManager(
         Log.i(TAG, "sent hello: ${DeviceInfo.width}x${DeviceInfo.height} @${DeviceInfo.refreshRate}")
     }
 
-    /** Sends a touch event. Cheap enough to call straight from the input thread. */
-    fun sendTouch(event: TouchEvent) {
-        val writer = controlWriter ?: return
-        try {
-            writer.write(
-                Protocol.Channel.TOUCH, 0, 0,
-                System.nanoTime() / 1000, event.encode(),
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "could not send touch", e)
+    /** Sends a batch of touch events off the UI thread with a single socket flush. */
+    fun sendTouchBatch(events: Array<TouchEvent>, count: Int) {
+        val handler = ioHandler ?: return
+        handler.post {
+            val writer = controlWriter ?: return@post
+            val nowUs = System.nanoTime() / 1000
+            try {
+                for (i in 0 until count) {
+                    events[i].encodeInto(touchScratch, touchScratchView)
+                    writer.write(
+                        Protocol.Channel.TOUCH,
+                        0,
+                        0,
+                        nowUs,
+                        touchScratch,
+                        TouchEvent.TOUCH_PAYLOAD_LEN,
+                        flush = (i == count - 1),
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "could not send touch", e)
+            }
+        }
+    }
+
+    fun sendTouch(action: Byte, slot: Int, x: Double, y: Double) {
+        val handler = ioHandler ?: return
+        handler.post {
+            val writer = controlWriter ?: return@post
+            touchScratchView.clear()
+            touchScratchView.put(action)
+            touchScratchView.putInt(slot)
+            touchScratchView.putDouble(x)
+            touchScratchView.putDouble(y)
+            try {
+                writer.write(
+                    Protocol.Channel.TOUCH,
+                    0,
+                    0,
+                    System.nanoTime() / 1000,
+                    touchScratch,
+                    TouchEvent.TOUCH_PAYLOAD_LEN,
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "could not send touch", e)
+            }
+        }
+    }
+
+    /** Sends an urgent Reference Frame Invalidation (RFI) request to the host. */
+    fun sendRfi(lastGoodPtsUs: Long) {
+        val handler = ioHandler ?: return
+        handler.postAtFrontOfQueue {
+            val writer = controlWriter ?: return@postAtFrontOfQueue
+            try {
+                writer.write(
+                    Protocol.Channel.CONTROL,
+                    Protocol.ControlKind.RFI,
+                    0,
+                    lastGoodPtsUs,
+                    EMPTY_PAYLOAD,
+                )
+                Log.d(TAG, "sent RFI (lastGoodPtsUs=$lastGoodPtsUs)")
+            } catch (e: Exception) {
+                Log.w(TAG, "could not send RFI", e)
+            }
         }
     }
 
     /** Periodic health report that drives the host's adaptive bitrate controller. */
     fun sendStats(queueDepth: Int, decoded: Long, dropped: Long, lastPtsUs: Long, renderedAtUs: Long) {
-        val writer = controlWriter ?: return
-        val json = JSONObject().apply {
-            put("decode_queue_depth", queueDepth)
-            put("frames_decoded", decoded)
-            put("frames_dropped", dropped)
-            put("last_frame_pts_us", lastPtsUs)
-            put("rendered_at_us", renderedAtUs)
-        }
-        try {
-            writer.write(
-                Protocol.Channel.CONTROL, Protocol.ControlKind.STATS,
-                0, System.nanoTime() / 1000, json.toString().toByteArray(),
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "could not send stats", e)
+        val handler = ioHandler ?: return
+        handler.post {
+            val writer = controlWriter ?: return@post
+            val json = JSONObject().apply {
+                put("decode_queue_depth", queueDepth)
+                put("frames_decoded", decoded)
+                put("frames_dropped", dropped)
+                put("last_frame_pts_us", lastPtsUs)
+                put("rendered_at_us", renderedAtUs)
+            }
+            try {
+                writer.write(
+                    Protocol.Channel.CONTROL, Protocol.ControlKind.STATS,
+                    0, System.nanoTime() / 1000, json.toString().toByteArray(),
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "could not send stats", e)
+            }
         }
     }
 
@@ -178,16 +251,15 @@ class ConnectionManager(
         try {
             val socket = videoServer!!.accept()
             val reader = FrameReader(socket.inputStream)
-            // One reusable buffer: at 60fps, allocating per frame would keep the
-            // GC busy for no reason.
             var buf = ByteArray(512 * 1024)
 
             while (running.get()) {
                 val header = reader.readHeader()
-                if (header.length > buf.size) buf = ByteArray(header.length.coerceAtLeast(buf.size * 2))
+                if (header.length > buf.size) {
+                    buf = ByteArray(header.length.coerceAtLeast(buf.size * 2))
+                }
                 reader.readPayload(header, buf)
-                val isConfig = (header.flags.toInt() and Protocol.Flags.CODEC_CONFIG.toInt()) != 0
-                callbacks.onVideoFrame(buf, header.length, header.ptsUs, isConfig)
+                callbacks.onVideoFrame(buf, header.length, header.ptsUs, header.flags)
             }
         } catch (e: Exception) {
             if (running.get()) {
@@ -204,8 +276,6 @@ class ConnectionManager(
             cameraSocket = socket
             cameraWriter = FrameWriter(socket.outputStream)
             Log.i(TAG, "camera channel connected")
-            // Host-bound only; nothing to read. Park until shutdown so the
-            // socket stays open.
             while (running.get()) Thread.sleep(1000)
         } catch (e: Exception) {
             if (running.get()) Log.e(TAG, "camera channel failed", e)
@@ -227,6 +297,9 @@ class ConnectionManager(
 
     override fun close() {
         running.set(false)
+        ioThread?.quitSafely()
+        ioThread = null
+        ioHandler = null
         listOf<Closeable?>(controlServer, videoServer, cameraServer, controlSocket, cameraSocket)
             .forEach { runCatching { it?.close() } }
         controlWriter = null
@@ -235,5 +308,6 @@ class ConnectionManager(
 
     private companion object {
         const val TAG = "extraspace"
+        val EMPTY_PAYLOAD = ByteArray(0)
     }
 }

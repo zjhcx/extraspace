@@ -4,8 +4,10 @@
 //! separate tasks without a lock between them -- video frames go out while touch
 //! events and stats come back, and neither should ever wait on the other.
 
+use std::io::IoSlice;
+
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use xs_proto::{Channel, Header, ProtoError, HEADER_LEN};
 
 #[derive(Debug, thiserror::Error)]
@@ -36,23 +38,23 @@ impl Frame {
 }
 
 pub struct FrameReader<R> {
-    inner: R,
+    inner: BufReader<R>,
     buf: BytesMut,
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
     pub fn new(inner: R) -> Self {
         Self {
-            inner,
+            inner: BufReader::with_capacity(64 * 1024, inner),
             buf: BytesMut::with_capacity(64 * 1024),
         }
     }
 
     /// Reads exactly one frame, waiting as long as necessary.
     ///
-    /// A desynced stream surfaces as [`ProtoError::BadMagic`] on the very next
-    /// read rather than being silently misinterpreted, because the header carries
-    /// a magic number and the length is validated against a ceiling.
+    /// Buffered so high-rate touch bursts (120–240 Hz per finger) arriving in a
+    /// single USB transfer are parsed out of userspace memory rather than issuing
+    /// two `read` syscalls per event.
     pub async fn read_frame(&mut self) -> Result<Frame> {
         let mut head = [0u8; HEADER_LEN];
         match self.inner.read_exact(&mut head).await {
@@ -61,10 +63,11 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             Err(e) => return Err(e.into()),
         }
         let header = Header::decode(&head)?;
+        let len = header.len as usize;
 
-        self.buf.clear();
-        self.buf.resize(header.len as usize, 0);
-        if header.len > 0 {
+        self.buf.reserve(len.max(4096));
+        self.buf.resize(len, 0);
+        if len > 0 {
             match self.inner.read_exact(&mut self.buf).await {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -90,6 +93,8 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
         Self { inner }
     }
 
+    /// Writes header + payload via vectored I/O (`writev`), avoiding allocating a
+    /// temporary `Vec` and copying every 60 fps video frame in userspace.
     pub async fn write_frame(
         &mut self,
         channel: Channel,
@@ -105,12 +110,31 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
             len: payload.len() as u32,
             pts_us,
         };
-        // One write per frame where possible: two syscalls per video frame at
-        // 60fps is noise, but interleaving with another task's write is not.
-        let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
-        out.extend_from_slice(&header.encode());
-        out.extend_from_slice(payload);
-        self.inner.write_all(&out).await?;
+        let hdr_bytes = header.encode();
+        if payload.is_empty() {
+            self.inner.write_all(&hdr_bytes).await?;
+            return Ok(());
+        }
+
+        let mut hdr_written = 0usize;
+        let mut pay_written = 0usize;
+        while hdr_written < HEADER_LEN || pay_written < payload.len() {
+            let n = if hdr_written < HEADER_LEN {
+                let slices = [
+                    IoSlice::new(&hdr_bytes[hdr_written..]),
+                    IoSlice::new(&payload[pay_written..]),
+                ];
+                self.inner.write_vectored(&slices).await?
+            } else {
+                self.inner.write(&payload[pay_written..]).await?
+            };
+            if n == 0 {
+                return Err(Error::Closed);
+            }
+            let from_hdr = n.min(HEADER_LEN.saturating_sub(hdr_written));
+            hdr_written += from_hdr;
+            pay_written += n - from_hdr;
+        }
         Ok(())
     }
 
@@ -143,6 +167,28 @@ mod tests {
         assert_eq!(frame.header.flags, flags::KEYFRAME);
         assert_eq!(frame.header.pts_us, 42);
         assert_eq!(&frame.payload[..], payload);
+    }
+
+    #[tokio::test]
+    async fn large_vectored_frame_survives_partial_writes() {
+        // Tiny 64-byte duplex buffer forces multiple partial write_vectored calls.
+        let (client, server) = tokio::io::duplex(64);
+        let payload: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+
+        let write_task = tokio::spawn(async move {
+            let mut writer = FrameWriter::new(client);
+            writer
+                .write_frame(Channel::VideoDown, 0, flags::KEYFRAME, 999, &payload)
+                .await
+                .unwrap();
+        });
+
+        let mut reader = FrameReader::new(server);
+        let frame = reader.read_frame().await.unwrap();
+        write_task.await.unwrap();
+        assert_eq!(&frame.payload[..], &expected[..]);
+        assert_eq!(frame.header.pts_us, 999);
     }
 
     #[tokio::test]

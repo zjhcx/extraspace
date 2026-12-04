@@ -111,9 +111,6 @@ impl V4l2Writer {
             .build();
 
         let parse = make("h264parse")?;
-        let decode = make("avdec_h264")?;
-        let convert = make("videoconvert")?;
-        let scale = make("videoscale")?;
 
         // YUY2 is the format essentially every v4l2 consumer understands.
         let caps = gst::ElementFactory::make("capsfilter")
@@ -137,19 +134,41 @@ impl V4l2Writer {
                 element: "v4l2sink",
             })?;
 
-        let elements = [
-            source.upcast_ref(),
-            &parse,
-            &decode,
-            &convert,
-            &scale,
-            &caps,
-            &sink,
-        ];
-        pipeline.add_many(elements)?;
-        gst::Element::link_many(elements)?;
+        // Prefer VA-API GPU decode + VPP colour conversion (`gst-plugin-va`) when
+        // present so 1080p@30 webcam passthrough costs negligible CPU.
+        let use_va_decode = gst::ElementFactory::find("vah264dec").is_some()
+            && gst::ElementFactory::find("vapostproc").is_some();
+        if use_va_decode {
+            let decode = make("vah264dec")?;
+            let postproc = make("vapostproc")?;
+            let elements = [
+                source.upcast_ref(),
+                &parse,
+                &decode,
+                &postproc,
+                &caps,
+                &sink,
+            ];
+            pipeline.add_many(elements)?;
+            gst::Element::link_many(elements)?;
+        } else {
+            let decode = make("avdec_h264")?;
+            let convert = make("videoconvert")?;
+            let scale = make("videoscale")?;
+            let elements = [
+                source.upcast_ref(),
+                &parse,
+                &decode,
+                &convert,
+                &scale,
+                &caps,
+                &sink,
+            ];
+            pipeline.add_many(elements)?;
+            gst::Element::link_many(elements)?;
+        }
 
-        info!(device = %device.display(), "virtual camera ready");
+        info!(device = %device.display(), va_decode = use_va_decode, "virtual camera ready");
         Ok(Self {
             pipeline,
             source,

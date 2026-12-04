@@ -31,6 +31,8 @@ object Protocol {
     object Flags {
         const val KEYFRAME: Short = 1
         const val CODEC_CONFIG: Short = 2
+        const val INTRA_REFRESH: Short = 4
+        const val DISCONTINUITY: Short = 8
     }
 
     object ControlKind {
@@ -41,6 +43,7 @@ object Protocol {
         const val PING: Byte = 4
         const val PONG: Byte = 5
         const val ERROR: Byte = 6
+        const val RFI: Byte = 7
     }
 
     object TouchAction {
@@ -69,24 +72,25 @@ class ProtocolException(message: String) : IOException(message)
 
 /** Reads length-prefixed frames from a stream. Not thread-safe; one per socket. */
 class FrameReader(input: InputStream) {
-    private val stream = DataInputStream(input.buffered(64 * 1024))
+    private val stream = DataInputStream(input.buffered(128 * 1024))
     private val headerBuf = ByteArray(Protocol.HEADER_LEN)
+    private val headerView = ByteBuffer.wrap(headerBuf).order(ByteOrder.LITTLE_ENDIAN)
 
     fun readHeader(): FrameHeader {
         stream.readFully(headerBuf)
-        val bb = ByteBuffer.wrap(headerBuf).order(ByteOrder.LITTLE_ENDIAN)
-        val magic = bb.int
+        headerView.clear()
+        val magic = headerView.int
         if (magic != Protocol.MAGIC) {
             throw ProtocolException(
                 "bad magic 0x${magic.toUInt().toString(16)} - host/app protocol mismatch " +
                     "or a desynced stream"
             )
         }
-        val channel = bb.get()
-        val kind = bb.get()
-        val flags = bb.short
-        val length = bb.int
-        val ptsUs = bb.long
+        val channel = headerView.get()
+        val kind = headerView.get()
+        val flags = headerView.short
+        val length = headerView.int
+        val ptsUs = headerView.long
         if (length < 0 || length > Protocol.MAX_PAYLOAD) {
             throw ProtocolException("payload of $length bytes is out of range")
         }
@@ -109,35 +113,48 @@ class FrameReader(input: InputStream) {
 class FrameWriter(output: OutputStream) {
     private val stream = output.buffered(64 * 1024)
     private val headerBuf = ByteArray(Protocol.HEADER_LEN)
+    private val headerView = ByteBuffer.wrap(headerBuf).order(ByteOrder.LITTLE_ENDIAN)
 
     @Synchronized
-    fun write(channel: Byte, kind: Byte, flags: Short, ptsUs: Long, payload: ByteArray, length: Int = payload.size) {
-        ByteBuffer.wrap(headerBuf).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putInt(Protocol.MAGIC)
-            put(channel)
-            put(kind)
-            putShort(flags)
-            putInt(length)
-            putLong(ptsUs)
-        }
+    fun write(
+        channel: Byte,
+        kind: Byte,
+        flags: Short,
+        ptsUs: Long,
+        payload: ByteArray,
+        length: Int = payload.size,
+        flush: Boolean = true,
+    ) {
+        headerView.clear()
+        headerView.putInt(Protocol.MAGIC)
+        headerView.put(channel)
+        headerView.put(kind)
+        headerView.putShort(flags)
+        headerView.putInt(length)
+        headerView.putLong(ptsUs)
         stream.write(headerBuf)
         if (length > 0) stream.write(payload, 0, length)
+        if (flush) stream.flush()
+    }
+
+    @Synchronized
+    fun flush() {
         stream.flush()
     }
 }
 
 /**
  * A single touch point. Fixed 21-byte encoding rather than JSON: these arrive at
- * up to 120 Hz per finger and parse cost is not free.
+ * up to 240 Hz per finger and parse/allocation cost matters.
  */
 data class TouchEvent(val action: Byte, val slot: Int, val x: Double, val y: Double) {
-    fun encode(): ByteArray =
-        ByteBuffer.allocate(TOUCH_PAYLOAD_LEN).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put(action)
-            putInt(slot)
-            putDouble(x)
-            putDouble(y)
-        }.array()
+    fun encodeInto(dest: ByteArray, view: ByteBuffer) {
+        view.clear()
+        view.put(action)
+        view.putInt(slot)
+        view.putDouble(x)
+        view.putDouble(y)
+    }
 
     companion object {
         const val TOUCH_PAYLOAD_LEN = 21

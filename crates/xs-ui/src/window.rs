@@ -11,7 +11,7 @@
 //! authorised -- are entirely fixable by the user, so each gets its own page
 //! saying exactly which buttons to press.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -40,6 +40,7 @@ struct Widgets {
     stat_fps: adw::ActionRow,
     stat_latency: adw::ActionRow,
     stat_encoder: adw::ActionRow,
+    panel_size: Cell<(u32, u32)>,
 }
 
 pub fn build(app: &adw::Application, engine: EngineHandle, config: Rc<RefCell<Config>>) {
@@ -202,6 +203,7 @@ fn build_content(window_title: adw::WindowTitle) -> (gtk::Widget, Widgets) {
         stat_fps,
         stat_latency,
         stat_encoder,
+        panel_size: Cell::new((2000, 1200)),
     };
     (stack.upcast(), widgets)
 }
@@ -327,12 +329,11 @@ fn wire_controls(widgets: &Rc<Widgets>, engine: &EngineHandle, config: &Rc<RefCe
 }
 
 fn update_scale_subtitle(widgets: &Rc<Widgets>, config: &Rc<RefCell<Config>>) {
-    // Show what the chosen scale actually produces. Without this, "1.5×" is an
-    // abstraction the user has to take on trust.
+    // Show what the chosen scale actually produces. Sized against a reference
+    // 2000x1200 panel until a tablet connects and reports its true panel size.
     let scale = config.borrow().scale;
-    // Sized against the reference 2000x1200 panel until a tablet reports its own,
-    // which is enough to make the trade-off concrete before connecting.
-    let (w, h) = xs_core::virtual_size_for(2000, 1200, scale);
+    let (panel_w, panel_h) = widgets.panel_size.get();
+    let (w, h) = xs_core::virtual_size_for(panel_w, panel_h, scale);
     widgets
         .scale_row
         .set_subtitle(&format!("{w} × {h} — larger scale means bigger text"));
@@ -360,7 +361,7 @@ fn listen_to_engine(widgets: &Rc<Widgets>, engine: &EngineHandle, config: &Rc<Re
     });
 }
 
-fn apply_state(widgets: &Rc<Widgets>, state: &State, _config: &Rc<RefCell<Config>>) {
+fn apply_state(widgets: &Rc<Widgets>, state: &State, config: &Rc<RefCell<Config>>) {
     let show_status = |icon: &str, title: &str, description: &str, button: Option<&str>| {
         widgets.status.set_icon_name(Some(icon));
         widgets.status.set_title(title);
@@ -431,10 +432,14 @@ fn apply_state(widgets: &Rc<Widgets>, state: &State, _config: &Rc<RefCell<Config
             device,
             width,
             height,
+            panel_width,
+            panel_height,
             encoder,
         } => {
             widgets.window_title.set_subtitle(device);
             widgets.spinner.stop();
+            widgets.panel_size.set((*panel_width, *panel_height));
+            update_scale_subtitle(widgets, config);
             widgets
                 .stat_resolution
                 .set_subtitle(&format!("{width} × {height}"));
