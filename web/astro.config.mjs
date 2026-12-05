@@ -1,11 +1,14 @@
 // @ts-check
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+import starlightLlmsTxt from 'starlight-llms-txt';
 
 // https://astro.build/config
 export default defineConfig({
+	site: 'https://extraspace.zcx.app',
 	integrations: [
 		starlight({
+			plugins: [starlightLlmsTxt()],
 			title: 'Extraspace',
 			description: '将 Android 平板变成 GNOME Wayland 的真正第二块显示器 — 原生多点触控与摄像头映射',
 			logo: {
