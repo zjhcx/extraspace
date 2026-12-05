@@ -58,6 +58,7 @@ fn main() -> glib::ExitCode {
 }
 
 fn session_config(config: &Config) -> xs_core::SessionConfig {
+    let tcp_host = (!config.tcp_host.trim().is_empty()).then(|| config.tcp_host.trim().to_owned());
     xs_core::SessionConfig {
         mode: config.display_mode(),
         scale: config.scale,
@@ -65,16 +66,22 @@ fn session_config(config: &Config) -> xs_core::SessionConfig {
         bounds: config.bounds(),
         mirror_source: config.mirror_source.clone(),
         placement: config.placement.clone(),
+        remember_placement: config.remember_placement,
         apk_path: bundled_apk(),
         apk_version: APK_VERSION,
         camera_enabled: config.camera_enabled,
         camera_id: config.camera_id.clone(),
+        touch_enabled: config.touch_enabled,
+        tablet_auto_sleep: config.tablet_auto_sleep,
+        tcp_enabled: config.tcp_enabled,
+        tcp_host,
+        last_tcp_host: config.last_tcp_host.clone(),
     }
 }
 
 /// Must match `versionCode` in `android/app/build.gradle.kts`; the host pushes a
 /// new APK whenever the tablet has an older one.
-const APK_VERSION: u32 = 7;
+const APK_VERSION: u32 = 8;
 
 /// Finds the companion APK.
 ///

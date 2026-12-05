@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">Extraspace</string>
     <string name="waiting_for_host">Waiting for your computer…\n\nKeep this screen open and start Extraspace on your desktop.</string>
+    <string name="waiting_for_host_with_ip">Waiting for your computer…\n\nConnect over USB (default) or LAN TCP (%1$s).</string>
     <string name="disconnected">Disconnected: %1$s</string>
     <string name="host_closed_connection">host closed connection</string>
     <string name="decoder_error">decoder error</string>

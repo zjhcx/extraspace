@@ -20,6 +20,15 @@ object Protocol {
     const val HEADER_LEN: Int = 20
     const val MAX_PAYLOAD: Int = 16 * 1024 * 1024
     const val VERSION: Int = 2
+    const val DISCOVERY_MAGIC = "XSPA_DISCOVER"
+
+    object Ports {
+        const val CONTROL = 27183
+        const val VIDEO = 27184
+        const val CAMERA = 27185
+        const val POWER = 27186
+        const val DISCOVERY = 27187
+    }
 
     object Channel {
         const val CONTROL: Byte = 0
@@ -45,6 +54,7 @@ object Protocol {
         const val PONG: Byte = 5
         const val ERROR: Byte = 6
         const val RFI: Byte = 7
+        const val TOUCH_CONTROL: Byte = 8
     }
 
     object TouchAction {
@@ -79,6 +89,7 @@ data class PowerEventData(
     val monotonicUs: Long,
     val locked: Boolean,
     val sleeping: Boolean,
+    val allowSleep: Boolean,
     val reason: String,
 )
 

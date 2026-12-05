@@ -6,7 +6,7 @@
 //! and the entire GTK 4 window + system tray menu can hot-switch languages live
 //! without restarting the session.
 
-use xs_core::ConnectStep;
+use xs_core::{ConnectStep, ConnectionKind};
 
 /// User-facing language preference stored in `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -153,9 +153,45 @@ impl Locale {
         let s = self.strings();
         match step {
             ConnectStep::LookingForTablet => s.step_looking_for_tablet,
+            ConnectStep::ConnectingTcp => s.step_connecting_tcp,
             ConnectStep::WaitingForHello => s.step_waiting_for_hello,
             ConnectStep::CreatingDisplay => s.step_creating_display,
             ConnectStep::StartingPipeline => s.step_starting_pipeline,
+        }
+    }
+
+    pub fn transport_label(self, kind: &ConnectionKind) -> String {
+        match kind {
+            ConnectionKind::Usb => "USB".into(),
+            ConnectionKind::Simulated => "Simulated".into(),
+            ConnectionKind::Tcp { host } => match self {
+                Self::En => format!("TCP · {host} (Experimental)"),
+                Self::ZhCn => format!("TCP · {host}（实验性）"),
+                Self::ZhTw => format!("TCP · {host}（實驗性）"),
+                Self::Ja => format!("TCP · {host}（実験的）"),
+            },
+        }
+    }
+
+    pub fn tcp_group_description(self, learned_ip: Option<&str>) -> String {
+        let base = self.strings().tcp_group_desc;
+        let Some(ip) = learned_ip.filter(|s| !s.is_empty()) else {
+            return base.to_string();
+        };
+        match self {
+            Self::En => format!("{base}\nLast detected tablet IP: {ip}"),
+            Self::ZhCn => format!("{base}\n最近识别到的平板 IP：{ip}"),
+            Self::ZhTw => format!("{base}\n最近識別到的平板 IP：{ip}"),
+            Self::Ja => format!("{base}\n最後に検出されたタブレット IP: {ip}"),
+        }
+    }
+
+    pub fn no_tablet_description(self, tcp_enabled: bool) -> String {
+        let s = self.strings();
+        if tcp_enabled {
+            format!("{}\n\n{}", s.no_tablet_desc, s.no_tablet_tcp_hint)
+        } else {
+            s.no_tablet_desc.to_string()
         }
     }
 
@@ -211,9 +247,13 @@ impl Locale {
 }
 
 pub struct Strings {
+    pub tab_display: &'static str,
+    pub tab_settings: &'static str,
+
     pub main_menu_tooltip: &'static str,
     pub about_comments: &'static str,
 
+    pub menu_settings: &'static str,
     pub menu_stay_in_tray: &'static str,
     pub menu_language: &'static str,
     pub lang_auto: &'static str,
@@ -222,6 +262,7 @@ pub struct Strings {
     pub menu_quit: &'static str,
 
     pub shortcuts_section_general: &'static str,
+    pub shortcuts_settings: &'static str,
     pub shortcuts_quit: &'static str,
 
     pub display_group_title: &'static str,
@@ -240,6 +281,22 @@ pub struct Strings {
     pub tablet_camera_title: &'static str,
     pub tablet_camera_subtitle: &'static str,
 
+    pub layout_input_group_title: &'static str,
+    pub remember_placement_title: &'static str,
+    pub remember_placement_subtitle: &'static str,
+    pub touch_title: &'static str,
+    pub touch_subtitle: &'static str,
+
+    pub power_group_title: &'static str,
+    pub auto_sleep_title: &'static str,
+    pub auto_sleep_subtitle: &'static str,
+
+    pub tcp_group_title: &'static str,
+    pub tcp_group_desc: &'static str,
+    pub tcp_switch_title: &'static str,
+    pub tcp_switch_subtitle: &'static str,
+    pub tcp_host_title: &'static str,
+
     pub background_group_title: &'static str,
     pub language_row_title: &'static str,
     pub language_row_subtitle: &'static str,
@@ -247,6 +304,7 @@ pub struct Strings {
     pub stay_in_tray_subtitle: &'static str,
 
     pub stats_group_title: &'static str,
+    pub stat_transport: &'static str,
     pub stat_resolution: &'static str,
     pub stat_bitrate: &'static str,
     pub stat_fps: &'static str,
@@ -269,9 +327,11 @@ pub struct Strings {
 
     pub no_tablet_title: &'static str,
     pub no_tablet_desc: &'static str,
+    pub no_tablet_tcp_hint: &'static str,
     pub unauth_title: &'static str,
     pub connecting_title: &'static str,
     pub step_looking_for_tablet: &'static str,
+    pub step_connecting_tcp: &'static str,
     pub step_waiting_for_hello: &'static str,
     pub step_creating_display: &'static str,
     pub step_starting_pipeline: &'static str,
@@ -285,9 +345,13 @@ pub struct Strings {
 }
 
 static EN: Strings = Strings {
-    main_menu_tooltip: "Main Menu",
-    about_comments: "Use an Android tablet as an extra display and webcam, over USB.",
+    tab_display: "Display",
+    tab_settings: "Settings",
 
+    main_menu_tooltip: "Main Menu",
+    about_comments: "Use an Android tablet as an extra display and webcam, over USB or LAN TCP.",
+
+    menu_settings: "_Settings",
     menu_stay_in_tray: "Stay in System _Tray",
     menu_language: "_Language",
     lang_auto: "Follow System",
@@ -296,6 +360,7 @@ static EN: Strings = Strings {
     menu_quit: "_Quit",
 
     shortcuts_section_general: "General",
+    shortcuts_settings: "Open Settings",
     shortcuts_quit: "Quit Extraspace",
 
     display_group_title: "Display",
@@ -314,6 +379,24 @@ static EN: Strings = Strings {
     tablet_camera_title: "Tablet Camera",
     tablet_camera_subtitle: "Appears as “Extraspace Tablet Camera”",
 
+    layout_input_group_title: "Layout & Input",
+    remember_placement_title: "Remember Virtual Monitor Position",
+    remember_placement_subtitle:
+        "Restore saved monitor arrangement and rotation automatically on next connect",
+    touch_title: "Tablet Touch Input",
+    touch_subtitle: "Forward multi-touch gestures from the tablet to the desktop",
+
+    power_group_title: "Power Sync",
+    auto_sleep_title: "Tablet Auto-Sleep",
+    auto_sleep_subtitle:
+        "Put the tablet to sleep when the computer locks or suspends, and wake on unlock",
+
+    tcp_group_title: "Network Transport (Experimental)",
+    tcp_group_desc: "Experimental feature: Wi-Fi latency and stability depend on local signal quality. When enabled, USB is still used by default and Extraspace automatically falls back to LAN TCP only when USB is unavailable.",
+    tcp_switch_title: "Enable TCP Video Transport (Experimental)",
+    tcp_switch_subtitle: "Off by default; uses USB first and falls back to TCP when USB is unavailable",
+    tcp_host_title: "Tablet IP (Optional — blank for LAN auto-discover)",
+
     background_group_title: "General",
     language_row_title: "Language",
     language_row_subtitle: "Switch display language immediately",
@@ -321,6 +404,7 @@ static EN: Strings = Strings {
     stay_in_tray_subtitle: "Keep streaming in the background when closing this window",
 
     stats_group_title: "Statistics",
+    stat_transport: "Connection",
     stat_resolution: "Resolution",
     stat_bitrate: "Bitrate",
     stat_fps: "Frame Rate",
@@ -345,9 +429,11 @@ static EN: Strings = Strings {
     no_tablet_desc: "Connect your tablet over USB, then enable USB debugging:\n\n\
         1.  Settings → About tablet → tap “Build number” seven times\n\
         2.  Settings → System → Developer options → USB debugging",
+    no_tablet_tcp_hint: "Experimental TCP fallback is enabled: keep Extraspace open on the tablet on the same Wi-Fi, or specify its IP in Settings.",
     unauth_title: "Allow USB debugging",
     connecting_title: "Connecting",
     step_looking_for_tablet: "Looking for your tablet…",
+    step_connecting_tcp: "USB unavailable; connecting over TCP (experimental)…",
     step_waiting_for_hello: "Waiting for the tablet to introduce itself…",
     step_creating_display: "Creating the display…",
     step_starting_pipeline: "Starting the video pipeline…",
@@ -361,9 +447,13 @@ static EN: Strings = Strings {
 };
 
 static ZH_CN: Strings = Strings {
-    main_menu_tooltip: "主菜单",
-    about_comments: "通过 USB 将 Android 平板用作扩展显示器与网络摄像头。",
+    tab_display: "扩展屏",
+    tab_settings: "设置",
 
+    main_menu_tooltip: "主菜单",
+    about_comments: "通过 USB（默认）或局域网 TCP 将 Android 平板用作扩展显示器与网络摄像头。",
+
+    menu_settings: "设置(_S)",
     menu_stay_in_tray: "常驻系统托盘(_T)",
     menu_language: "语言(_L)",
     lang_auto: "跟随系统",
@@ -372,6 +462,7 @@ static ZH_CN: Strings = Strings {
     menu_quit: "退出(_Q)",
 
     shortcuts_section_general: "常规",
+    shortcuts_settings: "打开设置",
     shortcuts_quit: "退出 Extraspace",
 
     display_group_title: "显示",
@@ -390,6 +481,22 @@ static ZH_CN: Strings = Strings {
     tablet_camera_title: "平板摄像头",
     tablet_camera_subtitle: "设备名称显示为 “Extraspace Tablet Camera”",
 
+    layout_input_group_title: "显示布局与触控",
+    remember_placement_title: "记忆虚拟显示器位置",
+    remember_placement_subtitle: "下次连接时自动恢复虚拟显示器的相对排列位置与旋转方向",
+    touch_title: "平板触控输入",
+    touch_subtitle: "将平板上的多点触控实时转发至电脑桌面",
+
+    power_group_title: "电源协同",
+    auto_sleep_title: "平板自动休眠",
+    auto_sleep_subtitle: "电脑锁屏或休眠时让平板同步进入休眠，解锁时自动唤醒",
+
+    tcp_group_title: "网络传输（实验性功能）",
+    tcp_group_desc: "实验性功能：无线传输受 Wi-Fi 信号与路由器干扰影响，延迟与稳定性不及有线连接。手动开启后仍默认优先使用 USB，仅在 USB 不可用时自动切换为局域网 TCP 传输画面。",
+    tcp_switch_title: "启用 TCP 传输画面（实验性）",
+    tcp_switch_subtitle: "默认关闭；开启后优先使用 USB，USB 不可用时使用 TCP",
+    tcp_host_title: "平板 IP 地址（可选，留空自动局域网发现）",
+
     background_group_title: "常规与后台",
     language_row_title: "界面语言",
     language_row_subtitle: "立即切换应用窗口与系统托盘语言",
@@ -397,6 +504,7 @@ static ZH_CN: Strings = Strings {
     stay_in_tray_subtitle: "关闭主窗口时隐藏至托盘并在后台保持推流",
 
     stats_group_title: "实时统计",
+    stat_transport: "传输方式",
     stat_resolution: "分辨率",
     stat_bitrate: "码率",
     stat_fps: "帧率",
@@ -421,9 +529,11 @@ static ZH_CN: Strings = Strings {
     no_tablet_desc: "请通过 USB 连接平板，并开启 USB 调试：\n\n\
         1.  设置 → 关于平板电脑 → 连续点击七次“版本号”\n\
         2.  设置 → 系统 → 开发者选项 → 开启“USB 调试”",
+    no_tablet_tcp_hint: "已开启实验性 TCP 回退：也可保持平板端 Extraspace 处于打开状态并连接同一局域网 Wi-Fi，或在“设置”中填写平板 IP。",
     unauth_title: "请允许 USB 调试",
     connecting_title: "正在连接",
-    step_looking_for_tablet: "正在查找平板…",
+    step_looking_for_tablet: "正在通过 USB 查找平板…",
+    step_connecting_tcp: "USB 不可用，正在通过 TCP（实验性）连接平板…",
     step_waiting_for_hello: "正在等待平板握手响应…",
     step_creating_display: "正在创建虚拟显示器…",
     step_starting_pipeline: "正在启动视频编码管线…",
@@ -437,9 +547,13 @@ static ZH_CN: Strings = Strings {
 };
 
 static ZH_TW: Strings = Strings {
-    main_menu_tooltip: "主選單",
-    about_comments: "透過 USB 將 Android 平板用作延伸顯示器與網路攝影機。",
+    tab_display: "延伸螢幕",
+    tab_settings: "設定",
 
+    main_menu_tooltip: "主選單",
+    about_comments: "透過 USB（預設）或區域網路 TCP 將 Android 平板用作延伸顯示器與網路攝影機。",
+
+    menu_settings: "設定(_S)",
     menu_stay_in_tray: "常駐系統匣(_T)",
     menu_language: "語言(_L)",
     lang_auto: "跟隨系統",
@@ -448,6 +562,7 @@ static ZH_TW: Strings = Strings {
     menu_quit: "結束(_Q)",
 
     shortcuts_section_general: "一般",
+    shortcuts_settings: "開啟設定",
     shortcuts_quit: "結束 Extraspace",
 
     display_group_title: "顯示",
@@ -466,6 +581,22 @@ static ZH_TW: Strings = Strings {
     tablet_camera_title: "平板攝影機",
     tablet_camera_subtitle: "裝置名稱顯示為「Extraspace Tablet Camera」",
 
+    layout_input_group_title: "顯示佈局與觸控",
+    remember_placement_title: "記憶虛擬顯示器位置",
+    remember_placement_subtitle: "下次連線時自動恢復虛擬顯示器的相對排列位置與旋轉方向",
+    touch_title: "平板觸控輸入",
+    touch_subtitle: "將平板上的多點觸控即時轉發至電腦桌面",
+
+    power_group_title: "電源協同",
+    auto_sleep_title: "平板自動休眠",
+    auto_sleep_subtitle: "電腦鎖定或休眠時讓平板同步進入休眠，解鎖時自動喚醒",
+
+    tcp_group_title: "網路傳輸（實驗性功能）",
+    tcp_group_desc: "實驗性功能：無線傳輸受 Wi-Fi 訊號與路由器干擾影響，延遲與穩定性不及有線連線。手動開啟後仍預設優先使用 USB，僅在 USB 不可用時自動切換為區域網路 TCP 傳輸畫面。",
+    tcp_switch_title: "啟用 TCP 傳輸畫面（實驗性）",
+    tcp_switch_subtitle: "預設關閉；開啟後優先使用 USB，USB 不可用時使用 TCP",
+    tcp_host_title: "平板 IP 位址（選填，留空自動區域網路探索）",
+
     background_group_title: "一般與背景",
     language_row_title: "介面語言",
     language_row_subtitle: "立即切換應用程式視窗與系統匣語言",
@@ -473,6 +604,7 @@ static ZH_TW: Strings = Strings {
     stay_in_tray_subtitle: "關閉主視窗時隱藏至系統匣並在背景保持串流",
 
     stats_group_title: "即時統計",
+    stat_transport: "傳輸方式",
     stat_resolution: "解析度",
     stat_bitrate: "位元率",
     stat_fps: "影格率",
@@ -497,9 +629,11 @@ static ZH_TW: Strings = Strings {
     no_tablet_desc: "請透過 USB 連接平板，並開啟 USB 偵錯：\n\n\
         1.  設定 → 關於平板電腦 → 連續點擊七次「版本號碼」\n\
         2.  設定 → 系統 → 開發人員選項 → 開啟「USB 偵錯」",
+    no_tablet_tcp_hint: "已開啟實驗性 TCP 回退：也可保持平板端 Extraspace 處於開啟狀態並連線同一區域網路 Wi-Fi，或在「設定」中填寫平板 IP。",
     unauth_title: "請允許 USB 偵錯",
     connecting_title: "正在連線",
-    step_looking_for_tablet: "正在尋找平板…",
+    step_looking_for_tablet: "正在透過 USB 尋找平板…",
+    step_connecting_tcp: "USB 不可用，正在透過 TCP（實驗性）連線平板…",
     step_waiting_for_hello: "正在等待平板握手回應…",
     step_creating_display: "正在建立虛擬顯示器…",
     step_starting_pipeline: "正在啟動視訊編碼管線…",
@@ -513,10 +647,13 @@ static ZH_TW: Strings = Strings {
 };
 
 static JA: Strings = Strings {
-    main_menu_tooltip: "メインメニュー",
-    about_comments:
-        "USB 経由で Android タブレットを拡張ディスプレイおよび Web カメラとして使用します。",
+    tab_display: "ディスプレイ",
+    tab_settings: "設定",
 
+    main_menu_tooltip: "メインメニュー",
+    about_comments: "USB（標準）または LAN TCP 経由で Android タブレットを拡張ディスプレイおよび Web カメラとして使用します。",
+
+    menu_settings: "設定(_S)",
     menu_stay_in_tray: "システムトレイに常駐(_T)",
     menu_language: "言語(_L)",
     lang_auto: "システム設定に従う",
@@ -525,6 +662,7 @@ static JA: Strings = Strings {
     menu_quit: "終了(_Q)",
 
     shortcuts_section_general: "全般",
+    shortcuts_settings: "設定を開く",
     shortcuts_quit: "Extraspace を終了",
 
     display_group_title: "ディスプレイ",
@@ -543,6 +681,22 @@ static JA: Strings = Strings {
     tablet_camera_title: "タブレットカメラ",
     tablet_camera_subtitle: "「Extraspace Tablet Camera」として認識されます",
 
+    layout_input_group_title: "レイアウトとタッチ入力",
+    remember_placement_title: "仮想モニターの位置を記憶",
+    remember_placement_subtitle: "次回接続時にモニターの配置と回転を自動的に復元します",
+    touch_title: "タブレットのタッチ入力",
+    touch_subtitle: "タブレットのマルチタッチ操作をデスクトップへリアルタイム転送",
+
+    power_group_title: "電源連動",
+    auto_sleep_title: "タブレットの自動スリープ",
+    auto_sleep_subtitle: "PC のロックやスリープ時にタブレットも自動的にスリープし、解除時に復帰します",
+
+    tcp_group_title: "ネットワーク転送（実験的機能）",
+    tcp_group_desc: "実験的機能: Wi-Fi 環境により遅延や安定性が有線より低下する場合があります。有効時もデフォルトで USB を優先し、USB が利用できない場合のみ LAN TCP へ自動フォールバックします。",
+    tcp_switch_title: "TCP 映像転送を有効化（実験的）",
+    tcp_switch_subtitle: "デフォルトは無効。USB を優先し、USB 不可時に TCP を使用します",
+    tcp_host_title: "タブレット IP（任意・空欄で LAN 自動検出）",
+
     background_group_title: "一般とバックグラウンド",
     language_row_title: "表示言語",
     language_row_subtitle: "ウィンドウとシステムトレイの言語を即座に切り替え",
@@ -550,6 +704,7 @@ static JA: Strings = Strings {
     stay_in_tray_subtitle: "ウィンドウを閉じてもトレイに格納してストリーミングを継続",
 
     stats_group_title: "統計情報",
+    stat_transport: "接続方式",
     stat_resolution: "解像度",
     stat_bitrate: "ビットレート",
     stat_fps: "フレームレート",
@@ -574,9 +729,11 @@ static JA: Strings = Strings {
     no_tablet_desc: "タブレットを USB で接続し、USB デバッグを有効にしてください:\n\n\
         1.  設定 → タブレット情報 →「ビルド番号」を 7 回タップ\n\
         2.  設定 → システム → 開発者向けオプション →「USB デバッグ」をオン",
+    no_tablet_tcp_hint: "実験的 TCP フォールバックが有効です: 同じ Wi-Fi 上でタブレットの Extraspace を開いたままにするか、「設定」で IP を指定してください。",
     unauth_title: "USB デバッグを許可してください",
     connecting_title: "接続中",
-    step_looking_for_tablet: "タブレットを探しています…",
+    step_looking_for_tablet: "USB でタブレットを探しています…",
+    step_connecting_tcp: "USB が利用できないため TCP（実験的）で接続しています…",
     step_waiting_for_hello: "タブレットの応答を待っています…",
     step_creating_display: "仮想ディスプレイを作成しています…",
     step_starting_pipeline: "映像パイプラインを起動しています…",
@@ -622,10 +779,12 @@ mod tests {
         for loc in [Locale::En, Locale::ZhCn, Locale::ZhTw, Locale::Ja] {
             let s = loc.strings();
             assert!(!s.display_group_title.is_empty());
+            assert!(!s.tcp_group_desc.is_empty());
             assert!(!s.tray_quit.is_empty());
             assert!(!loc.unauth_description("Tablet").is_empty());
             for step in [
                 ConnectStep::LookingForTablet,
+                ConnectStep::ConnectingTcp,
                 ConnectStep::WaitingForHello,
                 ConnectStep::CreatingDisplay,
                 ConnectStep::StartingPipeline,

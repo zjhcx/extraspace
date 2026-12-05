@@ -1,7 +1,6 @@
 package io.github.tymonoman.extraspace
 
 import android.net.LocalServerSocket
-import android.net.LocalSocket
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -11,20 +10,24 @@ import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
- * Owns the four abstract unix sockets the host connects to:
- * - `extraspace-control`: handshake, video/camera config, stats, ping/pong, touch, RFI
- * - `extraspace-video`: H.264 stream from host
- * - `extraspace-camera`: H.264 stream from tablet camera
- * - `extraspace-power`: independent bidirectional lock/unlock/suspend/resume & time sync
- *
- * Each server loops `accept()` while [running] is true so USB re-enumeration across
- * host suspend/resume reconnects cleanly without restarting `MirrorActivity`.
+ * Dual-stack listener accepting connections over both:
+ * - **USB (`LocalServerSocket`)**: `extraspace-control/video/camera/power`, used
+ *   by default via `adb forward`;
+ * - **LAN TCP (`ServerSocket`)**: ports `27183..27186`, plus UDP LAN discovery
+ *   responder on port `27187`, used when USB is unavailable and Experimental TCP
+ *   is enabled on the host.
  */
 class ConnectionManager(
     private val callbacks: Callbacks,
@@ -32,28 +35,42 @@ class ConnectionManager(
 ) : Closeable {
 
     interface Callbacks {
-        /** Host has sent the stream parameters; set up the decoder. */
         fun onVideoConfig(width: Int, height: Int, framerate: Int)
-        /** One access unit arrived from the video socket. */
         fun onVideoFrame(data: ByteArray, length: Int, ptsUs: Long, flags: Short)
-        /** Host asked us to start or stop the camera. */
         fun onCameraControl(enabled: Boolean, cameraId: String, width: Int, height: Int, framerate: Int, bitrateKbps: Int)
-        /** Host sent a lock/unlock/suspend/resume event on the dedicated power channel. */
+        fun onTouchControl(enabled: Boolean)
         fun onPowerEvent(kind: Byte, event: PowerEventData)
         fun onConnected()
         fun onDisconnected(reason: String)
     }
 
-    private val running = AtomicBoolean(false)
-    private var controlServer: LocalServerSocket? = null
-    private var videoServer: LocalServerSocket? = null
-    private var cameraServer: LocalServerSocket? = null
-    private var powerServer: LocalServerSocket? = null
+    private class StreamConn(
+        val input: InputStream,
+        val output: OutputStream,
+        private val raw: Closeable,
+    ) : Closeable {
+        override fun close() {
+            runCatching { raw.close() }
+        }
+    }
 
-    @Volatile private var controlSocket: LocalSocket? = null
-    @Volatile private var videoSocket: LocalSocket? = null
-    @Volatile private var cameraSocket: LocalSocket? = null
-    @Volatile private var powerSocket: LocalSocket? = null
+    private val running = AtomicBoolean(false)
+
+    private var controlUsbServer: LocalServerSocket? = null
+    private var videoUsbServer: LocalServerSocket? = null
+    private var cameraUsbServer: LocalServerSocket? = null
+    private var powerUsbServer: LocalServerSocket? = null
+
+    private var controlTcpServer: ServerSocket? = null
+    private var videoTcpServer: ServerSocket? = null
+    private var cameraTcpServer: ServerSocket? = null
+    private var powerTcpServer: ServerSocket? = null
+    private var discoverySocket: DatagramSocket? = null
+
+    @Volatile private var activeControl: StreamConn? = null
+    @Volatile private var activeVideo: StreamConn? = null
+    @Volatile private var activeCamera: StreamConn? = null
+    @Volatile private var activePower: StreamConn? = null
 
     @Volatile private var controlWriter: FrameWriter? = null
     @Volatile private var cameraWriter: FrameWriter? = null
@@ -69,120 +86,238 @@ class ConnectionManager(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        controlServer = LocalServerSocket(Protocol.Sockets.CONTROL)
-        videoServer = LocalServerSocket(Protocol.Sockets.VIDEO)
-        cameraServer = LocalServerSocket(Protocol.Sockets.CAMERA)
-        powerServer = LocalServerSocket(Protocol.Sockets.POWER)
+
+        controlUsbServer = LocalServerSocket(Protocol.Sockets.CONTROL)
+        videoUsbServer = LocalServerSocket(Protocol.Sockets.VIDEO)
+        cameraUsbServer = LocalServerSocket(Protocol.Sockets.CAMERA)
+        powerUsbServer = LocalServerSocket(Protocol.Sockets.POWER)
+
+        controlTcpServer = bindTcpServer(Protocol.Ports.CONTROL)
+        videoTcpServer = bindTcpServer(Protocol.Ports.VIDEO)
+        cameraTcpServer = bindTcpServer(Protocol.Ports.CAMERA)
+        powerTcpServer = bindTcpServer(Protocol.Ports.POWER)
+        discoverySocket = bindDiscoverySocket(Protocol.Ports.DISCOVERY)
 
         ioThread = HandlerThread("xs-control-out", Process.THREAD_PRIORITY_DISPLAY).also { it.start() }
         ioHandler = Handler(ioThread!!.looper)
         powerOutThread = HandlerThread("xs-power-out", Process.THREAD_PRIORITY_DISPLAY).also { it.start() }
         powerOutHandler = Handler(powerOutThread!!.looper)
 
-        thread(name = "xs-control") {
+        // USB accept loops
+        thread(name = "xs-ctrl-usb") {
             Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-            runControl()
+            acceptUsbLoop(controlUsbServer) { handleControl(it) }
         }
-        thread(name = "xs-video") {
+        thread(name = "xs-vid-usb") {
             Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-            runVideo()
+            acceptUsbLoop(videoUsbServer) { handleVideo(it) }
         }
-        thread(name = "xs-camera") { runCamera() }
-        thread(name = "xs-power") {
+        thread(name = "xs-cam-usb") { acceptUsbLoop(cameraUsbServer) { handleCamera(it) } }
+        thread(name = "xs-pwr-usb") {
             Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-            runPower()
+            acceptUsbLoop(powerUsbServer) { handlePower(it) }
         }
-        Log.i(TAG, "listening on all four sockets")
+
+        // TCP accept loops
+        thread(name = "xs-ctrl-tcp") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+            acceptTcpLoop(controlTcpServer, rxBuf = 128 * 1024) { handleControl(it) }
+        }
+        thread(name = "xs-vid-tcp") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+            acceptTcpLoop(videoTcpServer, rxBuf = 1024 * 1024) { handleVideo(it) }
+        }
+        thread(name = "xs-cam-tcp") { acceptTcpLoop(cameraTcpServer, rxBuf = 256 * 1024) { handleCamera(it) } }
+        thread(name = "xs-pwr-tcp") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+            acceptTcpLoop(powerTcpServer, rxBuf = 64 * 1024) { handlePower(it) }
+        }
+
+        // UDP LAN discovery responder
+        thread(name = "xs-lan-discover") { runDiscovery() }
+
+        Log.i(TAG, "listening on USB abstract sockets + TCP ${Protocol.Ports.CONTROL}..${Protocol.Ports.POWER}")
+    }
+
+    private fun bindTcpServer(port: Int): ServerSocket? = runCatching {
+        ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(port))
+        }
+    }.onFailure { e ->
+        Log.w(TAG, "could not bind TCP port $port", e)
+    }.getOrNull()
+
+    private fun bindDiscoverySocket(port: Int): DatagramSocket? = runCatching {
+        DatagramSocket(null).apply {
+            reuseAddress = true
+            broadcast = true
+            bind(InetSocketAddress(port))
+        }
+    }.onFailure { e ->
+        Log.w(TAG, "could not bind UDP discovery port $port", e)
+    }.getOrNull()
+
+    private fun acceptUsbLoop(server: LocalServerSocket?, handler: (StreamConn) -> Unit) {
+        val srv = server ?: return
+        while (running.get()) {
+            try {
+                val sock = srv.accept()
+                thread(name = "xs-usb-worker") {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+                    handler(StreamConn(sock.inputStream, sock.outputStream, sock))
+                }
+            } catch (e: Exception) {
+                if (running.get()) Log.d(TAG, "USB accept stopped: ${e.message}")
+                break
+            }
+        }
+    }
+
+    private fun acceptTcpLoop(server: ServerSocket?, rxBuf: Int, handler: (StreamConn) -> Unit) {
+        val srv = server ?: return
+        while (running.get()) {
+            try {
+                val sock = srv.accept()
+                runCatching {
+                    sock.tcpNoDelay = true
+                    sock.keepAlive = true
+                    sock.receiveBufferSize = rxBuf
+                }
+                thread(name = "xs-tcp-worker") {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+                    handler(StreamConn(sock.getInputStream(), sock.getOutputStream(), sock))
+                }
+            } catch (e: Exception) {
+                if (running.get()) Log.d(TAG, "TCP accept stopped: ${e.message}")
+                break
+            }
+        }
+    }
+
+    private fun runDiscovery() {
+        val sock = discoverySocket ?: return
+        val buf = ByteArray(256)
+        while (running.get()) {
+            try {
+                val packet = DatagramPacket(buf, buf.size)
+                sock.receive(packet)
+                val req = String(packet.data, packet.offset, packet.length, Charsets.UTF_8).trim()
+                if (!req.startsWith(Protocol.DISCOVERY_MAGIC)) continue
+                val replyJson = JSONObject().apply {
+                    put("magic", "XSPA")
+                    put("protocol_version", Protocol.VERSION)
+                    put("control_port", Protocol.Ports.CONTROL)
+                    put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}")
+                }.toString().toByteArray(Charsets.UTF_8)
+                val out = DatagramPacket(replyJson, replyJson.size, packet.socketAddress)
+                sock.send(out)
+            } catch (e: Exception) {
+                if (running.get()) Log.d(TAG, "UDP discovery stopped: ${e.message}")
+                break
+            }
+        }
     }
 
     // ------------------------------------------------------------- control
-    private fun runControl() {
-        while (running.get()) {
-            try {
-                val socket = controlServer!!.accept()
-                runCatching { controlSocket?.close() }
-                controlSocket = socket
-                val reader = FrameReader(socket.inputStream)
-                val writer = FrameWriter(socket.outputStream)
-                controlWriter = writer
+    private fun handleControl(conn: StreamConn) {
+        val prev = activeControl
+        activeControl = conn
+        prev?.close()
 
-                sendHello(writer)
-                callbacks.onConnected()
+        try {
+            val reader = FrameReader(conn.input)
+            val writer = FrameWriter(conn.output)
+            controlWriter = writer
 
-                while (running.get()) {
-                    val header = reader.readHeader()
-                    val payload = reader.readPayload(header)
-                    when (header.kind) {
-                        Protocol.ControlKind.VIDEO_CONFIG -> {
-                            val json = JSONObject(String(payload))
-                            callbacks.onVideoConfig(
-                                json.getInt("width"),
-                                json.getInt("height"),
-                                json.getInt("framerate"),
-                            )
-                        }
-                        Protocol.ControlKind.CAMERA_CONTROL -> {
-                            val json = JSONObject(String(payload))
-                            callbacks.onCameraControl(
-                                json.getBoolean("enabled"),
-                                json.optString("camera_id", "0"),
-                                json.optInt("width", 1920),
-                                json.optInt("height", 1080),
-                                json.optInt("framerate", 30),
-                                json.optInt("bitrate_kbps", 8000),
-                            )
-                        }
-                        Protocol.ControlKind.PING -> {
-                            writer.write(
-                                Protocol.Channel.CONTROL, Protocol.ControlKind.PONG,
-                                0, header.ptsUs, EMPTY_PAYLOAD,
-                            )
-                        }
-                        else -> Log.w(TAG, "unhandled control kind ${header.kind}")
+            sendHello(writer)
+            callbacks.onConnected()
+
+            while (running.get() && activeControl === conn) {
+                val header = reader.readHeader()
+                val payload = reader.readPayload(header)
+                when (header.kind) {
+                    Protocol.ControlKind.VIDEO_CONFIG -> {
+                        val json = JSONObject(String(payload))
+                        callbacks.onVideoConfig(
+                            json.getInt("width"),
+                            json.getInt("height"),
+                            json.getInt("framerate"),
+                        )
                     }
-                }
-            } catch (e: Exception) {
-                if (running.get()) {
-                    Log.e(TAG, "control channel closed", e)
-                    callbacks.onDisconnected(e.message ?: "control channel closed")
+                    Protocol.ControlKind.CAMERA_CONTROL -> {
+                        val json = JSONObject(String(payload))
+                        callbacks.onCameraControl(
+                            json.getBoolean("enabled"),
+                            json.optString("camera_id", "0"),
+                            json.optInt("width", 1920),
+                            json.optInt("height", 1080),
+                            json.optInt("framerate", 30),
+                            json.optInt("bitrate_kbps", 8000),
+                        )
+                    }
+                    Protocol.ControlKind.TOUCH_CONTROL -> {
+                        val json = JSONObject(String(payload))
+                        callbacks.onTouchControl(json.optBoolean("enabled", true))
+                    }
+                    Protocol.ControlKind.PING -> {
+                        writer.write(
+                            Protocol.Channel.CONTROL, Protocol.ControlKind.PONG,
+                            0, header.ptsUs, EMPTY_PAYLOAD,
+                        )
+                    }
+                    else -> Log.w(TAG, "unhandled control kind ${header.kind}")
                 }
             }
+        } catch (e: Exception) {
+            if (running.get() && activeControl === conn) {
+                Log.e(TAG, "control channel closed", e)
+                activeControl = null
+                controlWriter = null
+                callbacks.onDisconnected(e.message ?: "control channel closed")
+            }
+        } finally {
+            conn.close()
         }
     }
 
     // --------------------------------------------------------------- power
-    private fun runPower() {
-        while (running.get()) {
-            try {
-                val socket = powerServer!!.accept()
-                runCatching { powerSocket?.close() }
-                powerSocket = socket
-                val reader = FrameReader(socket.inputStream)
-                val writer = FrameWriter(socket.outputStream)
-                powerWriter = writer
+    private fun handlePower(conn: StreamConn) {
+        val prev = activePower
+        activePower = conn
+        prev?.close()
 
-                val (locked, sleeping) = initialPowerState()
-                writePowerFrame(writer, Protocol.PowerKind.STATE_SYNC, locked, sleeping, "tablet-initial-sync")
+        try {
+            val reader = FrameReader(conn.input)
+            val writer = FrameWriter(conn.output)
+            powerWriter = writer
 
-                while (running.get()) {
-                    val header = reader.readHeader()
-                    val payload = reader.readPayload(header)
-                    if (header.channel != Protocol.Channel.POWER) continue
-                    val json = JSONObject(String(payload))
-                    val ev = PowerEventData(
-                        unixTimeMs = json.optLong("unix_time_ms", 0L),
-                        monotonicUs = json.optLong("monotonic_us", header.ptsUs),
-                        locked = json.optBoolean("locked", false),
-                        sleeping = json.optBoolean("sleeping", false),
-                        reason = json.optString("reason", ""),
-                    )
-                    callbacks.onPowerEvent(header.kind, ev)
-                }
-            } catch (e: Exception) {
-                if (running.get()) {
-                    Log.d(TAG, "power channel closed: ${e.message}")
-                }
+            val (locked, sleeping) = initialPowerState()
+            writePowerFrame(writer, Protocol.PowerKind.STATE_SYNC, locked, sleeping, "tablet-initial-sync")
+
+            while (running.get() && activePower === conn) {
+                val header = reader.readHeader()
+                val payload = reader.readPayload(header)
+                if (header.channel != Protocol.Channel.POWER) continue
+                val json = JSONObject(String(payload))
+                val ev = PowerEventData(
+                    unixTimeMs = json.optLong("unix_time_ms", 0L),
+                    monotonicUs = json.optLong("monotonic_us", header.ptsUs),
+                    locked = json.optBoolean("locked", false),
+                    sleeping = json.optBoolean("sleeping", false),
+                    allowSleep = json.optBoolean("allow_sleep", true),
+                    reason = json.optString("reason", ""),
+                )
+                callbacks.onPowerEvent(header.kind, ev)
             }
+        } catch (e: Exception) {
+            if (running.get() && activePower === conn) {
+                activePower = null
+                powerWriter = null
+                Log.d(TAG, "power channel closed: ${e.message}")
+            }
+        } finally {
+            conn.close()
         }
     }
 
@@ -212,6 +347,7 @@ class ConnectionManager(
             put("monotonic_us", monoUs)
             put("locked", locked)
             put("sleeping", sleeping)
+            put("allow_sleep", true)
             put("reason", reason)
         }
         val bytes = json.toString().toByteArray()
@@ -245,7 +381,6 @@ class ConnectionManager(
         Log.i(TAG, "sent hello: ${DeviceInfo.width}x${DeviceInfo.height} @${DeviceInfo.refreshRate}")
     }
 
-    /** Sends a batch of touch events off the UI thread with a single socket flush. */
     fun sendTouchBatch(events: Array<TouchEvent>, count: Int) {
         val handler = ioHandler ?: return
         handler.post {
@@ -294,7 +429,6 @@ class ConnectionManager(
         }
     }
 
-    /** Sends an urgent Reference Frame Invalidation (RFI) request to the host. */
     fun sendRfi(lastGoodPtsUs: Long) {
         val handler = ioHandler ?: return
         handler.postAtFrontOfQueue {
@@ -314,7 +448,6 @@ class ConnectionManager(
         }
     }
 
-    /** Periodic health report that drives the host's adaptive bitrate controller. */
     fun sendStats(queueDepth: Int, decoded: Long, dropped: Long, lastPtsUs: Long, renderedAtUs: Long) {
         val handler = ioHandler ?: return
         handler.post {
@@ -338,51 +471,56 @@ class ConnectionManager(
     }
 
     // --------------------------------------------------------------- video
-    private fun runVideo() {
-        while (running.get()) {
-            try {
-                val socket = videoServer!!.accept()
-                runCatching { videoSocket?.close() }
-                videoSocket = socket
-                val reader = FrameReader(socket.inputStream)
-                var buf = ByteArray(512 * 1024)
+    private fun handleVideo(conn: StreamConn) {
+        val prev = activeVideo
+        activeVideo = conn
+        prev?.close()
 
-                while (running.get()) {
-                    val header = reader.readHeader()
-                    if (header.length > buf.size) {
-                        buf = ByteArray(header.length.coerceAtLeast(buf.size * 2))
-                    }
-                    reader.readPayload(header, buf)
-                    callbacks.onVideoFrame(buf, header.length, header.ptsUs, header.flags)
+        try {
+            val reader = FrameReader(conn.input)
+            var buf = ByteArray(512 * 1024)
+
+            while (running.get() && activeVideo === conn) {
+                val header = reader.readHeader()
+                if (header.length > buf.size) {
+                    buf = ByteArray(header.length.coerceAtLeast(buf.size * 2))
                 }
-            } catch (e: Exception) {
-                if (running.get()) {
-                    Log.e(TAG, "video channel closed", e)
-                }
+                reader.readPayload(header, buf)
+                callbacks.onVideoFrame(buf, header.length, header.ptsUs, header.flags)
             }
+        } catch (e: Exception) {
+            if (running.get() && activeVideo === conn) {
+                activeVideo = null
+                Log.e(TAG, "video channel closed", e)
+            }
+        } finally {
+            conn.close()
         }
     }
 
     // -------------------------------------------------------------- camera
-    private fun runCamera() {
-        while (running.get()) {
-            try {
-                val socket = cameraServer!!.accept()
-                runCatching { cameraSocket?.close() }
-                cameraSocket = socket
-                cameraWriter = FrameWriter(socket.outputStream)
-                Log.i(TAG, "camera channel connected")
-                val input = socket.inputStream
-                while (running.get() && input.read() != -1) {
-                    // Hold open until peer disconnects.
-                }
-            } catch (e: Exception) {
-                if (running.get()) Log.d(TAG, "camera channel closed: ${e.message}")
+    private fun handleCamera(conn: StreamConn) {
+        val prev = activeCamera
+        activeCamera = conn
+        prev?.close()
+
+        try {
+            cameraWriter = FrameWriter(conn.output)
+            Log.i(TAG, "camera channel connected")
+            while (running.get() && activeCamera === conn && conn.input.read() != -1) {
+                // Hold open until peer disconnects.
             }
+        } catch (e: Exception) {
+            if (running.get() && activeCamera === conn) {
+                activeCamera = null
+                cameraWriter = null
+                Log.d(TAG, "camera channel closed: ${e.message}")
+            }
+        } finally {
+            conn.close()
         }
     }
 
-    /** Sends one encoded camera access unit to the host. */
     fun sendCameraFrame(data: ByteArray, length: Int, ptsUs: Long, isConfig: Boolean, isKeyframe: Boolean) {
         val writer = cameraWriter ?: return
         var flags = 0
@@ -404,15 +542,24 @@ class ConnectionManager(
         powerOutThread = null
         powerOutHandler = null
         listOf<Closeable?>(
-            controlServer,
-            videoServer,
-            cameraServer,
-            powerServer,
-            controlSocket,
-            videoSocket,
-            cameraSocket,
-            powerSocket,
+            controlUsbServer,
+            videoUsbServer,
+            cameraUsbServer,
+            powerUsbServer,
+            controlTcpServer,
+            videoTcpServer,
+            cameraTcpServer,
+            powerTcpServer,
+            discoverySocket,
+            activeControl,
+            activeVideo,
+            activeCamera,
+            activePower,
         ).forEach { runCatching { it?.close() } }
+        activeControl = null
+        activeVideo = null
+        activeCamera = null
+        activePower = null
         controlWriter = null
         cameraWriter = null
         powerWriter = null

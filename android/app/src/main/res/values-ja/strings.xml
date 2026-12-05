@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">Extraspace</string>
     <string name="waiting_for_host">PC の接続を待っています…\n\nこの画面を開いたまま、デスクトップで Extraspace を起動してください。</string>
+    <string name="waiting_for_host_with_ip">PC の接続を待っています…\n\n標準の USB 接続、または実験的 TCP 接続（端末 IP: %1$s）が利用可能です。</string>
     <string name="disconnected">切断されました: %1$s</string>
     <string name="host_closed_connection">PC 側が接続を閉じました</string>
     <string name="decoder_error">デコーダーエラー</string>

@@ -30,14 +30,29 @@ pub const HEADER_LEN: usize = 20;
 /// Refuse absurd frames early rather than trying to allocate them.
 pub const MAX_PAYLOAD: u32 = 16 * 1024 * 1024;
 
-/// Default TCP ports, forwarded over adb. Chosen to sit just above scrcpy's 27183
-/// so the two can run side by side.
+/// Default TCP/UDP ports, forwarded over adb (USB) or connected directly over LAN (TCP).
+/// Chosen to sit just above scrcpy's 27183 so the two can run side by side.
 pub mod ports {
     pub const CONTROL: u16 = 27183;
     pub const VIDEO: u16 = 27184;
     pub const CAMERA: u16 = 27185;
     /// Dedicated bidirectional stream for host/tablet lock, unlock, and sleep sync.
     pub const POWER: u16 = 27186;
+    /// UDP broadcast port used to auto-discover tablets on the local network when
+    /// USB is unavailable.
+    pub const DISCOVERY: u16 = 27187;
+}
+
+/// Magic payload sent by the host as a UDP broadcast to [`ports::DISCOVERY`].
+pub const DISCOVERY_MAGIC: &[u8] = b"XSPA_DISCOVER";
+
+/// Unicast UDP JSON reply returned by a listening tablet on the LAN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryReply {
+    pub magic: String,
+    pub protocol_version: u32,
+    pub control_port: u16,
+    pub device_name: String,
 }
 
 /// Which logical stream a frame belongs to.
@@ -99,6 +114,8 @@ pub enum ControlKind {
     /// reference frame is lost, overwritten, or undecodable so the host emits an
     /// urgent IDR / intra refresh (`pts_us` carries the last good PTS).
     Rfi = 7,
+    /// Host -> device: enable or disable touch forwarding from the tablet.
+    TouchControl = 8,
 }
 
 impl ControlKind {
@@ -112,6 +129,7 @@ impl ControlKind {
             5 => Self::Pong,
             6 => Self::Error,
             7 => Self::Rfi,
+            8 => Self::TouchControl,
             _ => return None,
         })
     }
@@ -177,6 +195,10 @@ impl PowerKind {
     }
 }
 
+fn default_allow_sleep() -> bool {
+    true
+}
+
 /// JSON payload accompanying every [`Channel::Power`] frame.
 ///
 /// Carries both the authoritative `locked`/`sleeping` state after the transition
@@ -192,6 +214,10 @@ pub struct PowerEvent {
     pub locked: bool,
     /// Whether the sender is currently suspended / screen-off.
     pub sleeping: bool,
+    /// Whether the host permits the tablet to enter hardware sleep on host
+    /// lock/suspend (controlled by the user's "Tablet Auto-Sleep" setting).
+    #[serde(default = "default_allow_sleep")]
+    pub allow_sleep: bool,
     /// Optional human-readable transition note for diagnostics.
     #[serde(default)]
     pub reason: String,
@@ -238,6 +264,11 @@ pub struct CameraControl {
     pub height: u32,
     pub framerate: u32,
     pub bitrate_kbps: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TouchControl {
+    pub enabled: bool,
 }
 
 /// A single touch point, sent on [`Channel::Touch`].

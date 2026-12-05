@@ -87,12 +87,14 @@ impl PowerCoordinator {
         self.host_locked || self.host_sleeping || self.tablet_sleeping
     }
 
-    pub fn on_host_locked(&mut self, now_ms: u64) -> bool {
+    pub fn on_host_locked(&mut self, now_ms: u64, allow_sleep: bool) -> bool {
         if self.host_locked {
             return false;
         }
         self.host_locked = true;
-        self.tablet_sleeping = true;
+        if allow_sleep {
+            self.tablet_sleeping = true;
+        }
         self.last_host_event_ms = now_ms;
         true
     }
@@ -108,12 +110,14 @@ impl PowerCoordinator {
         true
     }
 
-    pub fn on_host_suspend(&mut self, now_ms: u64) -> bool {
+    pub fn on_host_suspend(&mut self, now_ms: u64, allow_sleep: bool) -> bool {
         if self.host_sleeping {
             return false;
         }
         self.host_sleeping = true;
-        self.tablet_sleeping = true;
+        if allow_sleep {
+            self.tablet_sleeping = true;
+        }
         self.last_host_event_ms = now_ms;
         true
     }
@@ -142,12 +146,18 @@ impl PowerCoordinator {
         }
     }
 
-    pub fn make_host_event(&self, monotonic_us: u64, reason: &str) -> PowerEvent {
+    pub fn make_host_event(
+        &self,
+        monotonic_us: u64,
+        allow_sleep: bool,
+        reason: &str,
+    ) -> PowerEvent {
         PowerEvent {
             unix_time_ms: unix_time_ms(),
             monotonic_us,
             locked: self.host_locked,
             sleeping: self.host_sleeping,
+            allow_sleep,
             reason: reason.to_string(),
         }
     }
@@ -409,8 +419,8 @@ mod tests {
         assert!(!c.should_pause_pipeline());
 
         // Host locks -> pause; duplicate lock signal is ignored.
-        assert!(c.on_host_locked(1_000));
-        assert!(!c.on_host_locked(1_005));
+        assert!(c.on_host_locked(1_000, true));
+        assert!(!c.on_host_locked(1_005, true));
         assert!(c.should_pause_pipeline());
 
         // Host unlocks -> resume.
@@ -418,7 +428,7 @@ mod tests {
         assert!(!c.should_pause_pipeline());
 
         // Host suspends -> both host_sleeping and tablet_sleeping become true.
-        assert!(c.on_host_suspend(3_000));
+        assert!(c.on_host_suspend(3_000, true));
         assert!(c.should_pause_pipeline());
         assert!(c.tablet_sleeping);
 
@@ -431,6 +441,11 @@ mod tests {
         // User unlocks GNOME -> resumes!
         assert!(c.on_host_unlocked(5_000));
         assert!(!c.should_pause_pipeline());
+
+        // With auto-sleep disabled, host lock still pauses pipeline without marking tablet asleep.
+        assert!(c.on_host_locked(6_000, false));
+        assert!(c.should_pause_pipeline());
+        assert!(!c.tablet_sleeping);
     }
 
     #[test]
@@ -441,6 +456,7 @@ mod tests {
             monotonic_us: 500_000,
             locked: true,
             sleeping: true,
+            allow_sleep: true,
             reason: "screen-off".into(),
         };
         c.on_tablet_event(PowerKind::TabletSleep, &sleep_ev, 10_000);
@@ -453,6 +469,7 @@ mod tests {
             monotonic_us: 2_450_000,
             locked: false,
             sleeping: false,
+            allow_sleep: true,
             reason: "user-present".into(),
         };
         c.on_tablet_event(PowerKind::TabletUnlocked, &wake_ev, 12_000);

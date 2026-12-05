@@ -23,6 +23,8 @@ import androidx.activity.ComponentActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -47,9 +49,11 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
     @Volatile private var streamWidth = 0
     @Volatile private var streamHeight = 0
 
-    /** Synchronised host power/lock flags and `host_unix_ms - tablet_unix_ms` clock offset. */
+    /** Synchronised host power/lock flags, feature switches, and clock offset. */
     @Volatile private var hostLocked = false
     @Volatile private var hostSuspended = false
+    @Volatile private var touchEnabled = true
+    @Volatile private var allowAutoSleep = true
     @Volatile private var hostClockOffsetMs = 0L
 
     private val screenStateReceiver = object : BroadcastReceiver() {
@@ -115,9 +119,6 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
         statusView = findViewById(R.id.status)
 
         registerScreenStateReceiver()
-
-        // Start listening on all four sockets immediately so the host never hits
-        // closed abstract sockets while SurfaceFlinger is still creating the Surface.
         startConnection()
 
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
@@ -174,9 +175,38 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
         return pm?.isInteractive != false
     }
 
+    private fun detectLanIp(): String? = runCatching {
+        val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+        val sorted = ifaces.sortedBy { iface ->
+            when {
+                iface.name.startsWith("wlan") -> 0
+                iface.name.startsWith("eth") -> 1
+                else -> 2
+            }
+        }
+        for (iface in sorted) {
+            if (!iface.isUp || iface.isLoopback) continue
+            for (addr in iface.inetAddresses) {
+                if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                    return@runCatching addr.hostAddress
+                }
+            }
+        }
+        null
+    }.getOrNull()
+
+    private fun waitingPrompt(): String {
+        val ip = detectLanIp()
+        return if (!ip.isNullOrEmpty()) {
+            getString(R.string.waiting_for_host_with_ip, ip)
+        } else {
+            getString(R.string.waiting_for_host)
+        }
+    }
+
     private fun startConnection() {
         if (connection != null) return
-        showStatus(getString(R.string.waiting_for_host))
+        showStatus(waitingPrompt())
         connection = ConnectionManager(this) {
             Pair(isKeyguardLocked(), !isDeviceInteractive())
         }.also { it.start() }
@@ -245,7 +275,6 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
         return SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ts))
     }
 
-    /** Safe to call from any thread; hops to the main thread itself. */
     private fun showStatus(text: String?) {
         main.post {
             statusView.text = text ?: ""
@@ -282,16 +311,22 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
         }
     }
 
+    override fun onTouchControl(enabled: Boolean) {
+        touchEnabled = enabled
+        Log.i(TAG, "touch input forwarding enabled=$enabled")
+    }
+
     override fun onPowerEvent(kind: Byte, event: PowerEventData) {
         if (event.unixTimeMs > 0L) {
             hostClockOffsetMs = event.unixTimeMs - System.currentTimeMillis()
         }
+        allowAutoSleep = event.allowSleep
         main.post {
             val timeStr = formatHostTime(event.unixTimeMs)
             Log.i(
                 TAG,
                 "power event kind=$kind locked=${event.locked} sleeping=${event.sleeping} " +
-                    "hostTime=$timeStr offsetMs=$hostClockOffsetMs reason=${event.reason}",
+                    "allowSleep=${event.allowSleep} hostTime=$timeStr reason=${event.reason}",
             )
 
             when {
@@ -300,10 +335,15 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
                     hostLocked = event.locked
                     surfaceView.alpha = 0f
                     releaseWakeLock()
-                    setKeepScreenOnFlag(false)
-                    setWindowBrightness(0.0f)
                     showStatus(getString(R.string.host_sleeping_status, timeStr))
-                    trySleepDevice()
+                    if (event.allowSleep) {
+                        setKeepScreenOnFlag(false)
+                        setWindowBrightness(0.0f)
+                        trySleepDevice()
+                    } else {
+                        setKeepScreenOnFlag(true)
+                        setWindowBrightness(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+                    }
                 }
 
                 kind == Protocol.PowerKind.HOST_LOCKED || event.locked -> {
@@ -311,10 +351,15 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
                     hostLocked = true
                     surfaceView.alpha = 0f
                     releaseWakeLock()
-                    setKeepScreenOnFlag(false)
-                    setWindowBrightness(0.0f)
                     showStatus(getString(R.string.host_locked_status, timeStr))
-                    trySleepDevice()
+                    if (event.allowSleep) {
+                        setKeepScreenOnFlag(false)
+                        setWindowBrightness(0.0f)
+                        trySleepDevice()
+                    } else {
+                        setKeepScreenOnFlag(true)
+                        setWindowBrightness(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+                    }
                 }
 
                 else -> {
@@ -366,13 +411,14 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
             "control channel closed", "video channel closed" -> getString(R.string.host_closed_connection)
             else -> reason
         }
-        showStatus(getString(R.string.disconnected, localised))
+        val ipSuffix = detectLanIp()?.let { "\n\nIP: $it" } ?: ""
+        showStatus(getString(R.string.disconnected, localised) + ipSuffix)
     }
 
     // --------------------------------------------------------------- touch
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (hostLocked || hostSuspended) return true
+        if (!touchEnabled || hostLocked || hostSuspended) return true
         val conn = connection ?: return false
         val sw = streamWidth
         val sh = streamHeight

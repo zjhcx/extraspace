@@ -4,8 +4,10 @@
 //! can abort. Teardown is therefore simple: cancel the children, close the mutter
 //! session, undo the adb forwards.
 //!
-//! The display half (`mutter` virtual monitor + `VideoPipeline`) and the USB
-//! transport link half (`Link`) are independently hot-swappable:
+//! The display half (`mutter` virtual monitor + `VideoPipeline`) and the
+//! transport link half (`Link`, carried over USB by default or experimental LAN
+//! TCP when USB is unavailable and explicitly enabled) are independently
+//! hot-swappable:
 //!
 //! * When the host suspends without locking or the tablet turns its screen off,
 //!   Mutter keeps the `RemoteDesktop.Session` alive, so `VideoPipeline` simply
@@ -14,10 +16,11 @@
 //!   `meta_remote_access_controller_inhibit_remote_access()` forcibly closes all
 //!   `RemoteDesktop`/`ScreenCast` sessions. On unlock (`ActiveChanged(false)`),
 //!   [`Active::ensure_display_healthy`] transparently opens a replacement Mutter
-//!   session (restoring the saved monitor placement) and `VideoPipeline` onto the
-//!   already-connected USB sockets so video and touch resume immediately.
-//! * Conversely, if USB VBUS resets during deep host suspend, resuming re-attaches
-//!   a fresh [`Link`] onto the existing display half without moving windows.
+//!   session (restoring the saved monitor placement if enabled) and `VideoPipeline`
+//!   onto the already-connected sockets so video and touch resume immediately.
+//! * Conversely, if USB/TCP sockets close during deep host suspend, resuming
+//!   re-attaches a fresh [`Link`] onto the existing display half without moving
+//!   windows.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,9 +33,10 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 use xs_mutter::{CaptureSource, CursorMode, DisplayConfig, MonitorPlacement};
 use xs_proto::{
-    flags, Channel, ControlKind, Hello, PowerEvent, PowerKind, TouchAction, TouchEvent, VideoConfig,
+    flags, Channel, ControlKind, Hello, PowerEvent, PowerKind, TouchAction, TouchControl,
+    TouchEvent, VideoConfig,
 };
-use xs_transport::{FrameReader, FrameWriter, Transport, TransportHandle};
+use xs_transport::{ConnectOptions, FrameReader, FrameWriter, Transport, TransportHandle};
 use xs_video::{EncodedFrame, VideoConfig as PipelineConfig, VideoPipeline};
 
 use crate::adaptive::{AdaptiveController, BitrateBounds, HealthSample};
@@ -49,6 +53,10 @@ const MIN_RFI_INTERVAL: Duration = Duration::from_millis(60);
 
 /// Timeout when flushing a power-state frame prior to host suspend.
 const POWER_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Conservative initial bitrate ceiling when starting over Wi-Fi / LAN TCP; the
+/// adaptive controller remains free to ramp higher if the link is clean.
+const TCP_INITIAL_MAX_KBPS: u32 = 16_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayMode {
@@ -69,11 +77,23 @@ pub struct SessionConfig {
     pub mirror_source: Option<String>,
     /// Saved virtual monitor position relative to a physical display.
     pub placement: Option<MonitorPlacement>,
+    /// Whether to restore & persist virtual monitor placement.
+    pub remember_placement: bool,
     /// Companion APK to push, if bundled with the build.
     pub apk_path: Option<PathBuf>,
     pub apk_version: u32,
     pub camera_enabled: bool,
     pub camera_id: String,
+    /// Whether tablet touch input should be forwarded into Mutter.
+    pub touch_enabled: bool,
+    /// Whether the tablet should automatically sleep on host lock/suspend.
+    pub tablet_auto_sleep: bool,
+    /// Experimental: allow falling back to LAN TCP when USB is unavailable.
+    pub tcp_enabled: bool,
+    /// Optional explicit tablet IP/hostname for experimental TCP fallback.
+    pub tcp_host: Option<String>,
+    /// Last tablet LAN IPv4 address learned over USB or UDP discovery.
+    pub last_tcp_host: Option<String>,
 }
 
 impl Default for SessionConfig {
@@ -85,10 +105,28 @@ impl Default for SessionConfig {
             bounds: BitrateBounds::default(),
             mirror_source: None,
             placement: None,
+            remember_placement: true,
             apk_path: None,
-            apk_version: 7,
+            apk_version: 8,
             camera_enabled: false,
             camera_id: "0".into(),
+            touch_enabled: true,
+            tablet_auto_sleep: true,
+            tcp_enabled: false,
+            tcp_host: None,
+            last_tcp_host: None,
+        }
+    }
+}
+
+impl SessionConfig {
+    fn connect_options(&self) -> ConnectOptions<'_> {
+        ConnectOptions {
+            tcp_enabled: self.tcp_enabled,
+            tcp_host: self.tcp_host.as_deref(),
+            last_tcp_host: self.last_tcp_host.as_deref(),
+            apk: self.apk_path.as_deref(),
+            apk_version: self.apk_version,
         }
     }
 }
@@ -108,7 +146,7 @@ type SharedWriter = Arc<Mutex<FrameWriter<OwnedWriteHalf>>>;
 type MutterSlot = Arc<RwLock<Arc<xs_mutter::Session>>>;
 type PipelineSlot = Arc<RwLock<Arc<VideoPipeline>>>;
 
-/// USB socket link half attached to a live [`Active`] display session.
+/// Socket link half attached to a live [`Active`] display session.
 struct Link {
     transport: TransportHandle,
     _idle_camera: Option<tokio::net::TcpStream>,
@@ -134,16 +172,13 @@ impl Link {
 struct Active {
     mutter_slot: MutterSlot,
     pipeline_slot: PipelineSlot,
-    /// Persistent encoded-frame channel bridging swappable `VideoPipeline`
-    /// instances and swappable USB `Link` instances.
     video_pump_tx: mpsc::Sender<EncodedFrame>,
     frames_rx: Arc<Mutex<mpsc::Receiver<EncodedFrame>>>,
     controller: Arc<Mutex<AdaptiveController>>,
     bitrate_tx: mpsc::UnboundedSender<u32>,
-    /// Tasks tied to the current `mutter` + `pipeline` generation (layout watcher
-    /// + frame pump); aborted and recreated if Mutter reaps the session on lock.
+    touch_enabled: Arc<AtomicBool>,
+    remember_placement: Arc<AtomicBool>,
     display_generation_tasks: Vec<JoinHandle<()>>,
-    /// Tasks tied to the whole `Active` lifetime (adaptive bitrate forwarder).
     persistent_tasks: Vec<JoinHandle<()>>,
     link: Link,
     device_name: String,
@@ -167,6 +202,7 @@ impl Active {
     fn streaming_state(&self) -> State {
         State::Streaming {
             device: self.device_name.clone(),
+            transport: self.link.transport.kind.clone(),
             width: self.width,
             height: self.height,
             panel_width: self.panel_width,
@@ -176,8 +212,6 @@ impl Active {
         }
     }
 
-    /// Synchronises GStreamer `Paused` / `Playing` state with [`PowerCoordinator`]
-    /// without touching the Mutter virtual monitor.
     fn reconcile_pipeline(&self, coord: &PowerCoordinator, events: &broadcast::Sender<Event>) {
         let pipeline = self.pipeline();
         let want_paused = coord.should_pause_pipeline();
@@ -196,16 +230,6 @@ impl Active {
         }
     }
 
-    /// Ensures the Mutter session and GStreamer pipeline are alive when resuming
-    /// to an active (unlocked & awake) state.
-    ///
-    /// * If Mutter kept the session open (e.g. tablet screen sleep or suspend
-    ///   without screen lock), resumes `gst::State::Playing` in place with zero
-    ///   virtual-monitor churn.
-    /// * If GNOME Shell's lock screen (`inhibit_remote_access`) reaped the Mutter
-    ///   session and PipeWire node, hot-swaps a new `xs_mutter::Session` +
-    ///   `VideoPipeline` (restoring the saved monitor placement) onto the live USB
-    ///   sockets so both video and touch work immediately after unlock.
     async fn ensure_display_healthy(
         &mut self,
         config: &SessionConfig,
@@ -238,15 +262,16 @@ impl Active {
         let _ = self.mutter().close().await;
 
         let current_kbps = self.controller.lock().await.current_kbps();
-        let saved_placement = shared_placement
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .or_else(|| config.placement.clone());
+        let saved_placement = if self.remember_placement.load(Ordering::Relaxed) {
+            shared_placement
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .or_else(|| config.placement.clone())
+        } else {
+            None
+        };
 
-        // GNOME Shell's `ActiveChanged(false)` can arrive a few milliseconds before
-        // `uninhibit_remote_access()` finishes clearing Mutter's inhibit counter;
-        // retry briefly if `CreateSession` is still inhibited.
         let mut last_err = None;
         for attempt in 0..10 {
             if attempt > 0 {
@@ -258,6 +283,7 @@ impl Active {
                 self.height,
                 current_kbps,
                 saved_placement.clone(),
+                &self.remember_placement,
                 shared_placement,
                 &self.video_pump_tx,
                 events,
@@ -311,9 +337,15 @@ impl Active {
         }
     }
 
-    async fn send_power(&self, kind: PowerKind, coord: &PowerCoordinator, reason: &str) {
+    async fn send_power(
+        &self,
+        kind: PowerKind,
+        coord: &PowerCoordinator,
+        allow_sleep: bool,
+        reason: &str,
+    ) {
         let mono = monotonic_us();
-        let ev = coord.make_host_event(mono, reason);
+        let ev = coord.make_host_event(mono, allow_sleep, reason);
         let Ok(payload) = serde_json::to_vec(&ev) else {
             return;
         };
@@ -383,7 +415,7 @@ pub async fn run(
                         power_coord.host_locked = power::query_host_locked().await;
                         power_coord.tablet_sleeping = false;
                         active = try_connect(
-                            &config,
+                            &mut config,
                             &shared_placement,
                             &power_coord,
                             &tablet_power_tx,
@@ -407,7 +439,7 @@ pub async fn run(
                                 config.placement = g.clone();
                             }
                             active = try_connect(
-                                &config,
+                                &mut config,
                                 &shared_placement,
                                 &power_coord,
                                 &tablet_power_tx,
@@ -425,7 +457,7 @@ pub async fn run(
                                 config.placement = g.clone();
                             }
                             active = try_connect(
-                                &config,
+                                &mut config,
                                 &shared_placement,
                                 &power_coord,
                                 &tablet_power_tx,
@@ -461,6 +493,53 @@ pub async fn run(
                         }
                     }
 
+                    Command::SetTouchEnabled(enabled) => {
+                        config.touch_enabled = enabled;
+                        if let Some(session) = active.as_ref() {
+                            session.touch_enabled.store(enabled, Ordering::Relaxed);
+                            let _ = send_touch_control(&session.link.control_writer, enabled).await;
+                        }
+                    }
+
+                    Command::SetTabletAutoSleep(enabled) => {
+                        config.tablet_auto_sleep = enabled;
+                        if !enabled {
+                            power_coord.tablet_sleeping = false;
+                        }
+                        if let Some(session) = active.as_ref() {
+                            session
+                                .send_power(
+                                    PowerKind::StateSync,
+                                    &power_coord,
+                                    enabled,
+                                    "auto-sleep-setting-changed",
+                                )
+                                .await;
+                        }
+                    }
+
+                    Command::SetRememberPlacement(enabled) => {
+                        config.remember_placement = enabled;
+                        if let Some(session) = active.as_ref() {
+                            session.remember_placement.store(enabled, Ordering::Relaxed);
+                        }
+                    }
+
+                    Command::SetTcp { enabled, host } => {
+                        config.tcp_enabled = enabled;
+                        config.tcp_host = host.filter(|s| !s.trim().is_empty());
+                        if !enabled
+                            && active
+                                .as_ref()
+                                .is_some_and(|s| s.link.transport.kind.is_tcp())
+                        {
+                            if let Some(session) = active.take() {
+                                session.shutdown().await;
+                            }
+                            emit(State::Idle);
+                        }
+                    }
+
                     Command::Shutdown => {
                         if let Some(session) = active.take() {
                             session.shutdown().await;
@@ -472,16 +551,28 @@ pub async fn run(
 
             Some(sig) = host_power_rx.recv() => {
                 let now_ms = power::unix_time_ms();
+                let allow_sleep = config.tablet_auto_sleep;
                 match sig {
                     HostPowerSignal::Locked => {
-                        if power_coord.on_host_locked(now_ms) {
-                            info!(unix_time_ms = now_ms, "host locked: pausing pipeline and sleeping tablet");
+                        if power_coord.on_host_locked(now_ms, allow_sleep) {
+                            info!(
+                                unix_time_ms = now_ms,
+                                allow_sleep,
+                                "host locked: pausing pipeline"
+                            );
                             if let Some(session) = active.as_ref() {
                                 session.reconcile_pipeline(&power_coord, &events);
                                 session
-                                    .send_power(PowerKind::HostLocked, &power_coord, "host-locked")
+                                    .send_power(
+                                        PowerKind::HostLocked,
+                                        &power_coord,
+                                        allow_sleep,
+                                        "host-locked",
+                                    )
                                     .await;
-                                session.link.transport.sleep_tablet().await;
+                                if allow_sleep {
+                                    session.link.transport.sleep_tablet().await;
+                                }
                             }
                         }
                     }
@@ -493,7 +584,7 @@ pub async fn run(
                                 if !session.link.is_alive() {
                                     reattach_session_link(
                                         session,
-                                        &config,
+                                        &mut config,
                                         &power_coord,
                                         &tablet_power_tx,
                                         &events,
@@ -510,24 +601,37 @@ pub async fn run(
                                     )
                                     .await;
                                 session
-                                    .send_power(PowerKind::HostUnlocked, &power_coord, "host-unlocked")
+                                    .send_power(
+                                        PowerKind::HostUnlocked,
+                                        &power_coord,
+                                        allow_sleep,
+                                        "host-unlocked",
+                                    )
                                     .await;
                             }
                         }
                     }
 
                     HostPowerSignal::Suspend { release_inhibitor } => {
-                        power_coord.on_host_suspend(now_ms);
+                        power_coord.on_host_suspend(now_ms, allow_sleep);
                         info!(
                             unix_time_ms = now_ms,
-                            "host suspending: pausing pipeline, keeping virtual display, sleeping tablet"
+                            allow_sleep,
+                            "host suspending: pausing pipeline, keeping virtual display"
                         );
                         if let Some(session) = active.as_ref() {
                             session.reconcile_pipeline(&power_coord, &events);
                             session
-                                .send_power(PowerKind::HostSuspend, &power_coord, "host-suspend")
+                                .send_power(
+                                    PowerKind::HostSuspend,
+                                    &power_coord,
+                                    allow_sleep,
+                                    "host-suspend",
+                                )
                                 .await;
-                            session.link.transport.sleep_tablet().await;
+                            if allow_sleep {
+                                session.link.transport.sleep_tablet().await;
+                            }
                         }
                         let _ = release_inhibitor.send(());
                     }
@@ -544,7 +648,7 @@ pub async fn run(
                             if !session.link.is_alive() {
                                 reattach_session_link(
                                     session,
-                                    &config,
+                                    &mut config,
                                     &power_coord,
                                     &tablet_power_tx,
                                     &events,
@@ -555,7 +659,12 @@ pub async fn run(
                                 session.link.transport.wake_tablet().await;
                             }
                             session
-                                .send_power(PowerKind::HostResume, &power_coord, "host-resume")
+                                .send_power(
+                                    PowerKind::HostResume,
+                                    &power_coord,
+                                    allow_sleep,
+                                    "host-resume",
+                                )
                                 .await;
                             session
                                 .ensure_display_healthy(
@@ -597,7 +706,12 @@ pub async fn run(
                         && power_coord.host_locked
                     {
                         session
-                            .send_power(PowerKind::HostLocked, &power_coord, "host-still-locked")
+                            .send_power(
+                                PowerKind::HostLocked,
+                                &power_coord,
+                                config.tablet_auto_sleep,
+                                "host-still-locked",
+                            )
                             .await;
                     }
                 }
@@ -607,8 +721,6 @@ pub async fn run(
     debug!("engine loop exited");
 }
 
-/// Opens a Mutter virtual/mirror display session and its `VideoPipeline`,
-/// wiring placement restoration and encoded-frame forwarding into `pump_tx`.
 #[allow(clippy::too_many_arguments)]
 async fn build_display_generation(
     config: &SessionConfig,
@@ -616,6 +728,7 @@ async fn build_display_generation(
     height: u32,
     bitrate_kbps: u32,
     initial_placement: Option<MonitorPlacement>,
+    remember_placement: &Arc<AtomicBool>,
     shared_placement: &Arc<std::sync::Mutex<Option<MonitorPlacement>>>,
     pump_tx: &mpsc::Sender<EncodedFrame>,
     events: &broadcast::Sender<Event>,
@@ -675,16 +788,25 @@ async fn build_display_generation(
     if matches!(mutter.config().source, CaptureSource::Virtual) {
         let mutter_for_layout = Arc::clone(&mutter);
         let shared_placement = Arc::clone(shared_placement);
+        let remember_flag = Arc::clone(remember_placement);
         let events_for_layout = events.clone();
+        let restore_target = if remember_flag.load(Ordering::Relaxed) {
+            initial_placement
+        } else {
+            None
+        };
         let (place_tx, mut place_rx) = mpsc::unbounded_channel();
 
         gen_tasks.push(tokio::spawn(async move {
             mutter_for_layout
-                .restore_and_watch_placement(initial_placement, place_tx)
+                .restore_and_watch_placement(restore_target, place_tx)
                 .await;
         }));
         gen_tasks.push(tokio::spawn(async move {
             while let Some(placement) = place_rx.recv().await {
+                if !remember_flag.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if let Ok(mut guard) = shared_placement.lock() {
                     *guard = Some(placement.clone());
                 }
@@ -696,19 +818,21 @@ async fn build_display_generation(
     Ok((mutter, pipeline, gen_tasks))
 }
 
-/// Reconnects the 4 USB sockets onto an existing [`Active`] session when USB
-/// re-enumerates across host suspend/resume, preserving `mutter` + `pipeline`.
 async fn reattach_session_link(
     session: &mut Active,
-    config: &SessionConfig,
+    config: &mut SessionConfig,
     power_coord: &PowerCoordinator,
     tablet_power_tx: &mpsc::UnboundedSender<(PowerKind, PowerEvent)>,
     events: &broadcast::Sender<Event>,
 ) {
-    info!("USB transport closed during sleep; re-attaching sockets without destroying virtual monitor");
+    info!("transport closed during sleep; re-attaching sockets without destroying virtual monitor");
     session.link.abort_tasks();
-    match Transport::reconnect(config.apk_path.as_deref(), config.apk_version).await {
-        Ok(transport) => {
+    match Transport::reconnect_with(config.connect_options()).await {
+        Ok(mut transport) => {
+            if let Some(ip) = transport.learned_tcp_host.take() {
+                config.last_tcp_host = Some(ip.clone());
+                let _ = events.send(Event::TcpHostLearned(ip));
+            }
             let (handle, control, video, camera, power_sock) = transport.split();
             let (control_rx, control_tx) = control.into_split();
             let mut control_reader = FrameReader::new(control_rx);
@@ -734,6 +858,8 @@ async fn reattach_session_link(
                 current_kbps,
                 config.camera_enabled,
                 &config.camera_id,
+                &session.touch_enabled,
+                config.tablet_auto_sleep,
                 &session.mutter_slot,
                 &session.pipeline_slot,
                 &session.frames_rx,
@@ -747,20 +873,20 @@ async fn reattach_session_link(
             {
                 Ok(new_link) => {
                     session.link = new_link;
+                    let _ = events.send(Event::State(session.streaming_state()));
                     info!("transport link re-attached to existing virtual monitor");
                 }
                 Err(e) => warn!(error = %e, "could not initialise re-attached link"),
             }
         }
         Err(e) => {
-            warn!(error = %e, "could not reconnect USB transport after resume");
+            warn!(error = %e, "could not reconnect transport after resume");
         }
     }
 }
 
-/// Connects and reports the outcome, returning the session on success.
 async fn try_connect(
-    config: &SessionConfig,
+    config: &mut SessionConfig,
     shared_placement: &Arc<std::sync::Mutex<Option<MonitorPlacement>>>,
     power_coord: &PowerCoordinator,
     tablet_power_tx: &mpsc::UnboundedSender<(PowerKind, PowerEvent)>,
@@ -800,7 +926,7 @@ fn state_for_error(e: &anyhow::Error) -> State {
 }
 
 async fn connect(
-    config: &SessionConfig,
+    config: &mut SessionConfig,
     shared_placement: &Arc<std::sync::Mutex<Option<MonitorPlacement>>>,
     power_coord: &PowerCoordinator,
     tablet_power_tx: &mpsc::UnboundedSender<(PowerKind, PowerEvent)>,
@@ -811,8 +937,22 @@ async fn connect(
     };
 
     step(ConnectStep::LookingForTablet);
-    let transport = Transport::connect(config.apk_path.as_deref(), config.apk_version).await?;
-    let device_name = transport.device.display_name();
+    let mut transport = Transport::connect_with(config.connect_options(), || {
+        step(ConnectStep::ConnectingTcp);
+    })
+    .await?;
+
+    if let Some(ip) = transport.learned_tcp_host.take() {
+        config.last_tcp_host = Some(ip.clone());
+        let _ = events.send(Event::TcpHostLearned(ip));
+    }
+
+    let is_tcp = transport.kind.is_tcp();
+    let device_name = if transport.device.model.is_some() {
+        transport.device.display_name()
+    } else {
+        String::new()
+    };
     let (handle, control, video, camera, power_sock) = transport.split();
 
     let (control_rx, control_tx) = control.into_split();
@@ -821,27 +961,47 @@ async fn connect(
 
     step(ConnectStep::WaitingForHello);
     let hello = read_hello(&mut control_reader).await?;
+    let device_name = if device_name.is_empty() {
+        hello.device_name.clone()
+    } else {
+        device_name
+    };
     info!(
         device = %hello.device_name,
+        transport = %handle.kind.label(),
         panel = format!("{}x{}", hello.width, hello.height),
         android = %hello.android_release,
         "tablet said hello"
     );
 
     let (width, height) = virtual_size_for(hello.width, hello.height, config.scale);
-    let start_kbps = starting_bitrate(width, height, config.framerate, config.bounds);
+    let mut start_kbps = starting_bitrate(width, height, config.framerate, config.bounds);
+    if is_tcp {
+        start_kbps = start_kbps
+            .min(TCP_INITIAL_MAX_KBPS)
+            .clamp(config.bounds.min_kbps, config.bounds.max_kbps);
+    }
+
+    let touch_enabled = Arc::new(AtomicBool::new(config.touch_enabled));
+    let remember_placement = Arc::new(AtomicBool::new(config.remember_placement));
 
     step(ConnectStep::CreatingDisplay);
     let (video_pump_tx, video_out_rx) = mpsc::channel::<EncodedFrame>(4);
     let frames_rx = Arc::new(Mutex::new(video_out_rx));
 
     step(ConnectStep::StartingPipeline);
+    let initial_placement = if config.remember_placement {
+        config.placement.clone()
+    } else {
+        None
+    };
     let (mutter, pipeline, display_generation_tasks) = build_display_generation(
         config,
         width,
         height,
         start_kbps,
-        config.placement.clone(),
+        initial_placement,
+        &remember_placement,
         shared_placement,
         &video_pump_tx,
         events,
@@ -885,6 +1045,8 @@ async fn connect(
         start_kbps,
         config.camera_enabled,
         &config.camera_id,
+        &touch_enabled,
+        config.tablet_auto_sleep,
         &mutter_slot,
         &pipeline_slot,
         &frames_rx,
@@ -903,6 +1065,8 @@ async fn connect(
         frames_rx,
         controller,
         bitrate_tx,
+        touch_enabled,
+        remember_placement,
         display_generation_tasks,
         persistent_tasks,
         link,
@@ -930,6 +1094,8 @@ async fn spawn_link(
     bitrate_kbps: u32,
     camera_enabled: bool,
     camera_id: &str,
+    touch_enabled: &Arc<AtomicBool>,
+    allow_sleep: bool,
     mutter_slot: &MutterSlot,
     pipeline_slot: &PipelineSlot,
     frames_rx: &Arc<Mutex<mpsc::Receiver<EncodedFrame>>>,
@@ -962,9 +1128,11 @@ async fn spawn_link(
         )
         .await?;
 
+    send_touch_control(&control_writer, touch_enabled.load(Ordering::Relaxed)).await?;
+
     {
         let mono = monotonic_us();
-        let initial_ev = power_coord.make_host_event(mono, "initial-sync");
+        let initial_ev = power_coord.make_host_event(mono, allow_sleep, "initial-sync");
         let initial_kind = if power_coord.host_sleeping {
             PowerKind::HostSuspend
         } else if power_coord.host_locked {
@@ -1094,6 +1262,7 @@ async fn spawn_link(
     let (touch_tx, mut touch_rx) = mpsc::unbounded_channel::<TouchEvent>();
     {
         let mutter_slot = Arc::clone(mutter_slot);
+        let touch_enabled = Arc::clone(touch_enabled);
         tasks.push(tokio::spawn(async move {
             let mut batch: Vec<TouchEvent> = Vec::with_capacity(16);
             while let Some(first) = touch_rx.recv().await {
@@ -1101,6 +1270,10 @@ async fn spawn_link(
                 push_coalesced_touch(&mut batch, first);
                 while let Ok(next) = touch_rx.try_recv() {
                     push_coalesced_touch(&mut batch, next);
+                }
+
+                if !touch_enabled.load(Ordering::Relaxed) {
+                    continue;
                 }
 
                 let mutter = mutter_slot.read().unwrap().clone();
@@ -1144,6 +1317,7 @@ async fn spawn_link(
     {
         let events = events.clone();
         let pipeline_slot = Arc::clone(pipeline_slot);
+        let touch_enabled = Arc::clone(touch_enabled);
         let controller = Arc::clone(controller);
         let rtt_us = Arc::clone(&rtt_us);
         let bitrate_tx = bitrate_tx.clone();
@@ -1179,7 +1353,7 @@ async fn spawn_link(
 
                 match frame.channel() {
                     Channel::Touch => {
-                        if current_pipeline.is_paused() {
+                        if current_pipeline.is_paused() || !touch_enabled.load(Ordering::Relaxed) {
                             continue;
                         }
                         let Some(touch) = TouchEvent::decode(&frame.payload) else {
@@ -1336,7 +1510,6 @@ async fn spawn_link(
     })
 }
 
-/// Reads frames until the tablet's `Hello` turns up.
 async fn read_hello<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut FrameReader<R>,
 ) -> anyhow::Result<Hello> {
@@ -1348,7 +1521,7 @@ async fn read_hello<R: tokio::io::AsyncRead + Unpin>(
             anyhow::ensure!(
                 hello.protocol_version == xs_proto::PROTOCOL_VERSION,
                 "the tablet app speaks protocol v{} but this build speaks v{}. \
-                 Reinstall the companion app.",
+                 Connect over USB once so Extraspace can upgrade the companion app.",
                 hello.protocol_version,
                 xs_proto::PROTOCOL_VERSION
             );
@@ -1356,6 +1529,22 @@ async fn read_hello<R: tokio::io::AsyncRead + Unpin>(
         }
     }
     anyhow::bail!("tablet never sent a Hello message")
+}
+
+async fn send_touch_control(writer: &SharedWriter, enabled: bool) -> anyhow::Result<()> {
+    let msg = TouchControl { enabled };
+    writer
+        .lock()
+        .await
+        .write_frame(
+            Channel::Control,
+            ControlKind::TouchControl as u8,
+            0,
+            0,
+            serde_json::to_string(&msg)?.as_bytes(),
+        )
+        .await?;
+    Ok(())
 }
 
 async fn send_camera_control(

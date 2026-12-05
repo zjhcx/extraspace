@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">Extraspace</string>
     <string name="waiting_for_host">正在等待电脑连接…\n\n请保持此界面开启，并在电脑桌面启动 Extraspace。</string>
+    <string name="waiting_for_host_with_ip">正在等待电脑连接…\n\n默认通过 USB 连接；开启实验性 TCP 后可通过局域网连接（本机 IP：%1$s）。</string>
     <string name="disconnected">已断开连接：%1$s</string>
     <string name="host_closed_connection">电脑端已关闭连接</string>
     <string name="decoder_error">解码器错误</string>

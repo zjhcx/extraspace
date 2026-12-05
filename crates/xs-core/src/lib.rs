@@ -21,6 +21,7 @@ pub use adaptive::{AdaptiveController, BitrateBounds, HealthSample};
 pub use power::PowerCoordinator;
 pub use session::{virtual_size_for, DisplayMode, SessionConfig};
 pub use xs_mutter::{AttachSide, MonitorPlacement};
+pub use xs_transport::ConnectionKind;
 
 /// Events per second the tablet reports and the controller consumes.
 pub const STATS_HZ: u64 = 2;
@@ -40,6 +41,14 @@ pub enum Command {
     SetBitrateBounds(BitrateBounds),
     /// Start or stop camera passthrough.
     SetCamera { enabled: bool, camera_id: String },
+    /// Enable or disable tablet touch input forwarding live.
+    SetTouchEnabled(bool),
+    /// Enable or disable automatic tablet sleep on host lock/suspend.
+    SetTabletAutoSleep(bool),
+    /// Enable or disable remembering & restoring virtual monitor placement.
+    SetRememberPlacement(bool),
+    /// Configure experimental TCP fallback when USB is unavailable.
+    SetTcp { enabled: bool, host: Option<String> },
     /// Shut the engine thread down.
     Shutdown,
 }
@@ -49,6 +58,7 @@ pub enum Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectStep {
     LookingForTablet,
+    ConnectingTcp,
     WaitingForHello,
     CreatingDisplay,
     StartingPipeline,
@@ -58,6 +68,9 @@ impl std::fmt::Display for ConnectStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LookingForTablet => f.write_str("Looking for your tablet…"),
+            Self::ConnectingTcp => {
+                f.write_str("USB unavailable; connecting over TCP (experimental)…")
+            }
             Self::WaitingForHello => f.write_str("Waiting for the tablet to introduce itself…"),
             Self::CreatingDisplay => f.write_str("Creating the display…"),
             Self::StartingPipeline => f.write_str("Starting the video pipeline…"),
@@ -81,6 +94,7 @@ pub enum State {
     /// Running (or paused in standby while locked/asleep with virtual display kept).
     Streaming {
         device: String,
+        transport: ConnectionKind,
         width: u32,
         height: u32,
         panel_width: u32,
@@ -110,6 +124,9 @@ pub enum Event {
     /// Emitted whenever the user moves or rotates the virtual monitor in GNOME
     /// Settings -> Displays, so the front end can persist it immediately.
     PlacementChanged(MonitorPlacement),
+    /// Emitted when the tablet's LAN IPv4 address is learned over USB or UDP
+    /// discovery so experimental TCP fallback can remember it.
+    TcpHostLearned(String),
     /// Non-fatal; shown as a toast rather than replacing the whole view.
     Warning(String),
 }

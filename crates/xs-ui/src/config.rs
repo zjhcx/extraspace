@@ -25,11 +25,24 @@ pub struct Config {
     /// Saved virtual monitor position relative to a physical display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<MonitorPlacement>,
+    /// Restore and update the virtual monitor's relative placement across sessions.
+    pub remember_placement: bool,
     pub framerate: u32,
     pub min_bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
     pub camera_enabled: bool,
     pub camera_id: String,
+    /// Forward multi-touch events from the tablet to the desktop.
+    pub touch_enabled: bool,
+    /// Put the tablet to sleep automatically when the computer locks or suspends.
+    pub tablet_auto_sleep: bool,
+    /// Experimental: fall back to LAN TCP when USB is unavailable (off by default).
+    pub tcp_enabled: bool,
+    /// Optional manual tablet IP/hostname for experimental TCP fallback.
+    pub tcp_host: String,
+    /// Last tablet LAN IPv4 learned automatically over USB or UDP discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tcp_host: Option<String>,
     /// Start streaming as soon as a tablet is detected.
     pub auto_connect: bool,
     /// Hide to the system tray instead of quitting when closing the window.
@@ -46,11 +59,17 @@ impl Default for Config {
             mode: "extend".into(),
             mirror_source: None,
             placement: None,
+            remember_placement: true,
             framerate: 60,
             min_bitrate_kbps: BitrateBounds::default().min_kbps,
             max_bitrate_kbps: BitrateBounds::default().max_kbps,
             camera_enabled: false,
             camera_id: "0".into(),
+            touch_enabled: true,
+            tablet_auto_sleep: true,
+            tcp_enabled: false,
+            tcp_host: String::new(),
+            last_tcp_host: None,
             auto_connect: true,
             close_to_tray: true,
             language: "auto".into(),
@@ -212,6 +231,11 @@ mod tests {
         assert_eq!(back.scale, 2.0);
         assert_eq!(back.framerate, 60);
         assert_eq!(back.placement, None);
+        assert!(back.remember_placement);
+        assert!(back.touch_enabled);
+        assert!(back.tablet_auto_sleep);
+        assert!(!back.tcp_enabled);
+        assert!(back.tcp_host.is_empty());
         assert!(back.close_to_tray);
         assert_eq!(back.language, "auto");
         assert_eq!(back.language_pref(), LanguagePref::Auto);

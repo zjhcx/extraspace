@@ -58,6 +58,8 @@ pub struct Device {
     pub state: DeviceState,
     /// From `adb devices -l`, e.g. `T_Tablet`. Shown in the UI.
     pub model: Option<String>,
+    /// True when attached over a physical USB bus rather than `adb connect ip:port`.
+    pub is_usb: bool,
 }
 
 impl Device {
@@ -140,6 +142,40 @@ impl Adb {
             return Err(Error::Unauthorized(d.display_name()));
         }
         Err(Error::NoDevice)
+    }
+
+    /// Finds a usable physical USB device (`is_usb == true`), ignoring TCP/wireless
+    /// `adb connect ip:port` entries so USB priority vs TCP fallback is unambiguous.
+    pub async fn require_usb_device(&self) -> Result<Device> {
+        let devices = self.devices().await?;
+        if let Some(d) = devices
+            .iter()
+            .find(|d| d.is_usb && d.state == DeviceState::Ready)
+        {
+            return Ok(d.clone());
+        }
+        if let Some(d) = devices
+            .iter()
+            .find(|d| d.is_usb && d.state == DeviceState::Unauthorized)
+        {
+            return Err(Error::Unauthorized(d.display_name()));
+        }
+        Err(Error::NoDevice)
+    }
+
+    /// Queries the tablet's Wi-Fi IPv4 address (`wlan0`) while connected over USB so
+    /// subsequent experimental TCP fallback already knows the tablet's address even
+    /// on networks that block UDP broadcast.
+    pub async fn wlan_ipv4(&self, serial: &str) -> Option<String> {
+        let fut = self.run_on(
+            serial,
+            &["shell", "ip", "-4", "-o", "addr", "show", "wlan0"],
+        );
+        let out = tokio::time::timeout(std::time::Duration::from_millis(1000), fut)
+            .await
+            .ok()?
+            .ok()?;
+        parse_ip_addr_output(&out)
     }
 
     /// Forwards a host TCP port to an abstract unix socket on the device.
@@ -313,11 +349,31 @@ fn parse_device_line(line: &str) -> Option<Device> {
         .split_whitespace()
         .find_map(|f| f.strip_prefix("model:"))
         .map(str::to_string);
+    let is_usb = line.split_whitespace().any(|f| f.starts_with("usb:"))
+        || (!serial.contains(':') && !serial.starts_with("emulator-"));
     Some(Device {
         serial,
         state,
         model,
+        is_usb,
     })
+}
+
+fn parse_ip_addr_output(out: &str) -> Option<String> {
+    for line in out.lines() {
+        let mut iter = line.split_whitespace();
+        while let Some(tok) = iter.next() {
+            if tok == "inet" {
+                if let Some(cidr) = iter.next() {
+                    let ip = cidr.split('/').next().unwrap_or("").trim();
+                    if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn which(binary: &str) -> Option<PathBuf> {
