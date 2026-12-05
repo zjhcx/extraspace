@@ -204,6 +204,17 @@ impl Adb {
                 // app holds no user state, so a clean reinstall is safe.
                 info!("existing APK has a different debug signature; reinstalling cleanly");
                 let _ = self
+                    .run_on(
+                        serial,
+                        &[
+                            "shell",
+                            "dpm",
+                            "remove-active-admin",
+                            "io.github.tymonoman.extraspace/.SleepAdminReceiver",
+                        ],
+                    )
+                    .await;
+                let _ = self
                     .run_on(serial, &["uninstall", "io.github.tymonoman.extraspace"])
                     .await;
                 self.run_on(serial, &["install", "-r", "-g", "-d", &path])
@@ -234,6 +245,22 @@ impl Adb {
         }
     }
 
+    /// Best-effort activation of `SleepAdminReceiver` over adb so the companion
+    /// app can call `DevicePolicyManager.lockNow()` directly when it receives
+    /// `HOST_LOCKED` or `HOST_SUSPEND`.
+    pub async fn enable_sleep_admin(&self, serial: &str) {
+        let fut = self.run_on(
+            serial,
+            &[
+                "shell",
+                "dpm",
+                "set-active-admin",
+                "io.github.tymonoman.extraspace/.SleepAdminReceiver",
+            ],
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), fut).await;
+    }
+
     /// Puts the tablet display to sleep (`KEYCODE_SLEEP` = 223). Bounded by a
     /// short timeout so host suspend preparation is never delayed if USB is
     /// already powering down.
@@ -244,14 +271,16 @@ impl Adb {
         }
     }
 
-    /// Wakes the tablet display (`KEYCODE_WAKEUP` = 224) and dismisses non-secure
-    /// swipe keyguards so `MirrorActivity` is immediately visible on host resume/unlock.
+    /// Wakes the tablet display (`KEYCODE_WAKEUP` = 224), dismisses non-secure
+    /// swipe keyguards, and brings the `singleTask` `MirrorActivity` (`showWhenLocked`
+    /// + `turnScreenOn`) back on top so the desktop appears immediately on unlock.
     pub async fn wake_device(&self, serial: &str) {
         let fut = self.run_on(
             serial,
             &[
                 "shell",
-                "input keyevent 224 && wm dismiss-keyguard >/dev/null 2>&1 || true",
+                "input keyevent 224 && wm dismiss-keyguard >/dev/null 2>&1; \
+                 am start -n io.github.tymonoman.extraspace/.MirrorActivity >/dev/null 2>&1 || true",
             ],
         );
         if let Err(e) = tokio::time::timeout(std::time::Duration::from_millis(1500), fut).await {

@@ -130,6 +130,7 @@ pub struct VideoPipeline {
     encoder: Encoder,
     stats: Arc<VideoStats>,
     paused: Arc<AtomicBool>,
+    errored: Arc<AtomicBool>,
     config: VideoConfig,
 }
 
@@ -405,6 +406,7 @@ impl VideoPipeline {
                 encoder,
                 stats,
                 paused,
+                errored: Arc::new(AtomicBool::new(false)),
                 config,
             },
             rx,
@@ -413,6 +415,7 @@ impl VideoPipeline {
 
     pub fn start(&self) -> Result<()> {
         self.paused.store(false, Ordering::SeqCst);
+        self.errored.store(false, Ordering::SeqCst);
         self.watch_bus();
         self.pipeline
             .set_state(gst::State::Playing)
@@ -421,13 +424,26 @@ impl VideoPipeline {
     }
 
     /// Transitions the GStreamer pipeline to [`gst::State::Paused`] while keeping
-    /// the PipeWire stream connected so Mutter does not destroy the virtual monitor.
+    /// the PipeWire stream connected when the Mutter session remains alive.
+    ///
+    /// If Mutter already tore down the PipeWire target node (GNOME screen lock's
+    /// `inhibit_remote_access`), releases the dead pipeline to `Null` cleanly so
+    /// the session loop can hot-swap a fresh display on unlock.
     pub fn pause(&self) -> Result<()> {
         if !self.paused.swap(true, Ordering::SeqCst) {
-            self.pipeline
-                .set_state(gst::State::Paused)
-                .map_err(|e| Error::Pipeline(e.to_string()))?;
-            info!("display pipeline paused (gst::State::Paused)");
+            if self.errored.load(Ordering::SeqCst) {
+                let _ = self.pipeline.set_state(gst::State::Null);
+                debug!("display pipeline marked paused after compositor node teardown");
+                return Ok(());
+            }
+            match self.pipeline.set_state(gst::State::Paused) {
+                Ok(_) => info!("display pipeline paused (gst::State::Paused)"),
+                Err(e) => {
+                    self.errored.store(true, Ordering::SeqCst);
+                    let _ = self.pipeline.set_state(gst::State::Null);
+                    debug!(error = %e, "could not pause pipeline cleanly; marked for rebuild on unlock");
+                }
+            }
         }
         Ok(())
     }
@@ -435,10 +451,16 @@ impl VideoPipeline {
     /// Transitions the GStreamer pipeline back to [`gst::State::Playing`] and
     /// immediately requests an IDR keyframe so the tablet resumes cleanly.
     pub fn resume(&self) -> Result<()> {
+        if self.errored.load(Ordering::SeqCst) {
+            return Err(Error::Pipeline(
+                "PipeWire target node was closed by compositor".into(),
+            ));
+        }
         if self.paused.swap(false, Ordering::SeqCst) {
-            self.pipeline
-                .set_state(gst::State::Playing)
-                .map_err(|e| Error::Pipeline(e.to_string()))?;
+            self.pipeline.set_state(gst::State::Playing).map_err(|e| {
+                self.errored.store(true, Ordering::SeqCst);
+                Error::Pipeline(e.to_string())
+            })?;
             self.request_keyframe();
             info!("display pipeline resumed (gst::State::Playing)");
         }
@@ -447,6 +469,10 @@ impl VideoPipeline {
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.errored.load(Ordering::SeqCst)
     }
 
     pub fn stop(&self) {
@@ -488,16 +514,31 @@ impl VideoPipeline {
         let Some(bus) = self.pipeline.bus() else {
             return;
         };
+        let paused = Arc::clone(&self.paused);
+        let errored = Arc::clone(&self.errored);
         std::thread::spawn(move || {
             for msg in bus.iter_timed(gst::ClockTime::NONE) {
                 match msg.view() {
                     gst::MessageView::Error(e) => {
-                        error!(
-                            source = ?e.src().map(|s| s.path_string()),
-                            error = %e.error(),
-                            debug = ?e.debug(),
-                            "pipeline error"
-                        );
+                        errored.store(true, Ordering::SeqCst);
+                        let err_msg = e.error().to_string();
+                        if paused.load(Ordering::SeqCst) || err_msg.contains("target not found") {
+                            // GNOME Shell's `inhibit_remote_access()` tears down the
+                            // PipeWire target node right as the lock screen activates;
+                            // the session loop hot-rebuilds the display on unlock.
+                            debug!(
+                                source = ?e.src().map(|s| s.path_string()),
+                                error = %err_msg,
+                                "PipeWire target closed by compositor (lock screen); awaiting unlock"
+                            );
+                        } else {
+                            error!(
+                                source = ?e.src().map(|s| s.path_string()),
+                                error = %err_msg,
+                                debug = ?e.debug(),
+                                "pipeline error"
+                            );
+                        }
                         break;
                     }
                     gst::MessageView::Warning(w) => {

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.KeyguardManager
 import android.app.admin.DevicePolicyManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -229,10 +230,11 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
         wakeLock = null
     }
 
-    private fun tryLockDeviceIfPermitted() {
+    private fun trySleepDevice() {
         runCatching {
-            val dpm = getSystemService(DevicePolicyManager::class.java)
-            if (dpm != null && dpm.activeAdmins?.isNotEmpty() == true) {
+            val dpm = getSystemService(DevicePolicyManager::class.java) ?: return
+            val admin = ComponentName(this, SleepAdminReceiver::class.java)
+            if (dpm.isAdminActive(admin) || dpm.activeAdmins?.isNotEmpty() == true) {
                 dpm.lockNow()
             }
         }
@@ -301,7 +303,7 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
                     setKeepScreenOnFlag(false)
                     setWindowBrightness(0.0f)
                     showStatus(getString(R.string.host_sleeping_status, timeStr))
-                    tryLockDeviceIfPermitted()
+                    trySleepDevice()
                 }
 
                 kind == Protocol.PowerKind.HOST_LOCKED || event.locked -> {
@@ -310,8 +312,9 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
                     surfaceView.alpha = 0f
                     releaseWakeLock()
                     setKeepScreenOnFlag(false)
-                    setWindowBrightness(0.01f)
+                    setWindowBrightness(0.0f)
                     showStatus(getString(R.string.host_locked_status, timeStr))
+                    trySleepDevice()
                 }
 
                 else -> {

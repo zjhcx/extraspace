@@ -4,22 +4,24 @@
 //! can abort. Teardown is therefore simple: cancel the children, close the mutter
 //! session, undo the adb forwards.
 //!
-//! The display half (`mutter` virtual monitor + `VideoPipeline`) is deliberately
-//! decoupled from the USB transport link half (`Link`):
+//! The display half (`mutter` virtual monitor + `VideoPipeline`) and the USB
+//! transport link half (`Link`) are independently hot-swappable:
 //!
-//! * When the host locks its screen or enters suspend (`PrepareForSleep(true)`), or
-//!   when the tablet turns its screen off, `VideoPipeline` transitions to
-//!   `gst::State::Paused` while `mutter` stays open so the virtual monitor is
-//!   never destroyed and desktop windows stay where they are.
-//! * An independent bidirectional socket (`extraspace-power`, [`Channel::Power`])
-//!   carries lock/unlock/suspend/resume transitions and wall-clock timestamps
-//!   between host and tablet without waiting behind video frames or touch bursts.
-//! * If USB VBUS resets while the host is suspended, resuming re-attaches a fresh
-//!   [`Link`] onto the existing `mutter` session + `VideoPipeline` seamlessly.
+//! * When the host suspends without locking or the tablet turns its screen off,
+//!   Mutter keeps the `RemoteDesktop.Session` alive, so `VideoPipeline` simply
+//!   transitions to `gst::State::Paused` and the virtual monitor stays untouched.
+//! * When GNOME Shell activates the lock screen (`screenShield`), `libmutter`'s
+//!   `meta_remote_access_controller_inhibit_remote_access()` forcibly closes all
+//!   `RemoteDesktop`/`ScreenCast` sessions. On unlock (`ActiveChanged(false)`),
+//!   [`Active::ensure_display_healthy`] transparently opens a replacement Mutter
+//!   session (restoring the saved monitor placement) and `VideoPipeline` onto the
+//!   already-connected USB sockets so video and touch resume immediately.
+//! * Conversely, if USB VBUS resets during deep host suspend, resuming re-attaches
+//!   a fresh [`Link`] onto the existing display half without moving windows.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::net::tcp::OwnedWriteHalf;
@@ -84,7 +86,7 @@ impl Default for SessionConfig {
             mirror_source: None,
             placement: None,
             apk_path: None,
-            apk_version: 6,
+            apk_version: 7,
             camera_enabled: false,
             camera_id: "0".into(),
         }
@@ -103,6 +105,8 @@ pub fn virtual_size_for(panel_width: u32, panel_height: u32, scale: f64) -> (u32
 }
 
 type SharedWriter = Arc<Mutex<FrameWriter<OwnedWriteHalf>>>;
+type MutterSlot = Arc<RwLock<Arc<xs_mutter::Session>>>;
+type PipelineSlot = Arc<RwLock<Arc<VideoPipeline>>>;
 
 /// USB socket link half attached to a live [`Active`] display session.
 struct Link {
@@ -128,14 +132,19 @@ impl Link {
 
 /// Everything belonging to one live virtual-display session.
 struct Active {
-    mutter: Arc<xs_mutter::Session>,
-    pipeline: Arc<VideoPipeline>,
-    /// Held behind a mutex so transport link replacement during suspend/resume
-    /// never drops the receiver (which would send EOS to `appsink`).
+    mutter_slot: MutterSlot,
+    pipeline_slot: PipelineSlot,
+    /// Persistent encoded-frame channel bridging swappable `VideoPipeline`
+    /// instances and swappable USB `Link` instances.
+    video_pump_tx: mpsc::Sender<EncodedFrame>,
     frames_rx: Arc<Mutex<mpsc::Receiver<EncodedFrame>>>,
     controller: Arc<Mutex<AdaptiveController>>,
     bitrate_tx: mpsc::UnboundedSender<u32>,
-    display_tasks: Vec<JoinHandle<()>>,
+    /// Tasks tied to the current `mutter` + `pipeline` generation (layout watcher
+    /// + frame pump); aborted and recreated if Mutter reaps the session on lock.
+    display_generation_tasks: Vec<JoinHandle<()>>,
+    /// Tasks tied to the whole `Active` lifetime (adaptive bitrate forwarder).
+    persistent_tasks: Vec<JoinHandle<()>>,
     link: Link,
     device_name: String,
     encoder_name: String,
@@ -147,6 +156,14 @@ struct Active {
 }
 
 impl Active {
+    fn mutter(&self) -> Arc<xs_mutter::Session> {
+        self.mutter_slot.read().unwrap().clone()
+    }
+
+    fn pipeline(&self) -> Arc<VideoPipeline> {
+        self.pipeline_slot.read().unwrap().clone()
+    }
+
     fn streaming_state(&self) -> State {
         State::Streaming {
             device: self.device_name.clone(),
@@ -155,25 +172,142 @@ impl Active {
             panel_width: self.panel_width,
             panel_height: self.panel_height,
             encoder: self.encoder_name.clone(),
-            paused: self.pipeline.is_paused(),
+            paused: self.pipeline().is_paused(),
         }
     }
 
     /// Synchronises GStreamer `Paused` / `Playing` state with [`PowerCoordinator`]
     /// without touching the Mutter virtual monitor.
     fn reconcile_pipeline(&self, coord: &PowerCoordinator, events: &broadcast::Sender<Event>) {
+        let pipeline = self.pipeline();
         let want_paused = coord.should_pause_pipeline();
-        let was_paused = self.pipeline.is_paused();
+        let was_paused = pipeline.is_paused();
         if want_paused && !was_paused {
-            if let Err(e) = self.pipeline.pause() {
+            if let Err(e) = pipeline.pause() {
                 warn!(error = %e, "could not pause video pipeline");
             }
             let _ = events.send(Event::State(self.streaming_state()));
         } else if !want_paused && was_paused {
-            if let Err(e) = self.pipeline.resume() {
-                warn!(error = %e, "could not resume video pipeline");
+            if let Err(e) = pipeline.resume() {
+                debug!(error = %e, "pipeline could not resume in place; will rebuild display");
+            } else {
+                let _ = events.send(Event::State(self.streaming_state()));
             }
-            let _ = events.send(Event::State(self.streaming_state()));
+        }
+    }
+
+    /// Ensures the Mutter session and GStreamer pipeline are alive when resuming
+    /// to an active (unlocked & awake) state.
+    ///
+    /// * If Mutter kept the session open (e.g. tablet screen sleep or suspend
+    ///   without screen lock), resumes `gst::State::Playing` in place with zero
+    ///   virtual-monitor churn.
+    /// * If GNOME Shell's lock screen (`inhibit_remote_access`) reaped the Mutter
+    ///   session and PipeWire node, hot-swaps a new `xs_mutter::Session` +
+    ///   `VideoPipeline` (restoring the saved monitor placement) onto the live USB
+    ///   sockets so both video and touch work immediately after unlock.
+    async fn ensure_display_healthy(
+        &mut self,
+        config: &SessionConfig,
+        shared_placement: &Arc<std::sync::Mutex<Option<MonitorPlacement>>>,
+        coord: &PowerCoordinator,
+        events: &broadcast::Sender<Event>,
+    ) {
+        if coord.should_pause_pipeline() {
+            self.reconcile_pipeline(coord, events);
+            return;
+        }
+
+        let mutter_alive = self.mutter().is_alive().await;
+        let pipeline_ok = !self.pipeline().has_error();
+        if mutter_alive && pipeline_ok {
+            self.reconcile_pipeline(coord, events);
+            return;
+        }
+
+        info!(
+            mutter_alive,
+            pipeline_ok,
+            "Mutter session was closed during screen lock; rebuilding display onto live sockets"
+        );
+
+        for task in self.display_generation_tasks.drain(..) {
+            task.abort();
+        }
+        self.pipeline().stop();
+        let _ = self.mutter().close().await;
+
+        let current_kbps = self.controller.lock().await.current_kbps();
+        let saved_placement = shared_placement
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| config.placement.clone());
+
+        // GNOME Shell's `ActiveChanged(false)` can arrive a few milliseconds before
+        // `uninhibit_remote_access()` finishes clearing Mutter's inhibit counter;
+        // retry briefly if `CreateSession` is still inhibited.
+        let mut last_err = None;
+        for attempt in 0..10 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            match build_display_generation(
+                config,
+                self.width,
+                self.height,
+                current_kbps,
+                saved_placement.clone(),
+                shared_placement,
+                &self.video_pump_tx,
+                events,
+            )
+            .await
+            {
+                Ok((new_mutter, new_pipeline, gen_tasks)) => {
+                    self.encoder_name = new_pipeline.encoder().human_name().to_string();
+                    let vc = VideoConfig {
+                        width: self.width,
+                        height: self.height,
+                        framerate: self.framerate,
+                        bitrate_kbps: current_kbps,
+                        codec: "h264".into(),
+                    };
+                    if let Ok(payload) = serde_json::to_vec(&vc) {
+                        let writer = Arc::clone(&self.link.control_writer);
+                        let _ = tokio::time::timeout(POWER_SEND_TIMEOUT, async move {
+                            writer
+                                .lock()
+                                .await
+                                .write_frame(
+                                    Channel::Control,
+                                    ControlKind::VideoConfig as u8,
+                                    0,
+                                    0,
+                                    &payload,
+                                )
+                                .await
+                        })
+                        .await;
+                    }
+                    new_pipeline.request_keyframe();
+                    *self.mutter_slot.write().unwrap() = new_mutter;
+                    *self.pipeline_slot.write().unwrap() = new_pipeline;
+                    self.display_generation_tasks = gen_tasks;
+                    let _ = events.send(Event::State(self.streaming_state()));
+                    info!(attempt, "display and touch session rebuilt after unlock");
+                    return;
+                }
+                Err(e) => {
+                    debug!(attempt, error = %e, "rebuilding Mutter session after unlock not ready yet");
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        if let Some(e) = last_err {
+            error!(error = %e, "could not rebuild Mutter display after unlock");
+            let _ = events.send(Event::Warning(format!("Display resume failed: {e}")));
         }
     }
 
@@ -197,13 +331,16 @@ impl Active {
     }
 
     async fn shutdown(mut self) {
-        for task in self.display_tasks.drain(..) {
+        for task in self.display_generation_tasks.drain(..) {
+            task.abort();
+        }
+        for task in self.persistent_tasks.drain(..) {
             task.abort();
         }
         self.link.abort_tasks();
-        self.pipeline.stop();
+        self.pipeline().stop();
         self.link.transport.disconnect().await;
-        if let Err(e) = self.mutter.close().await {
+        if let Err(e) = self.mutter().close().await {
             debug!(error = %e, "mutter session close");
         }
         info!("session stopped");
@@ -303,7 +440,7 @@ pub async fn run(
                         if let Some(session) = active.as_ref() {
                             let mut controller = session.controller.lock().await;
                             controller.set_bounds(bounds);
-                            session.pipeline.set_bitrate(controller.current_kbps());
+                            session.pipeline().set_bitrate(controller.current_kbps());
                         }
                     }
 
@@ -338,17 +475,20 @@ pub async fn run(
                 match sig {
                     HostPowerSignal::Locked => {
                         if power_coord.on_host_locked(now_ms) {
-                            info!(unix_time_ms = now_ms, "host locked: pausing pipeline, keeping virtual display");
+                            info!(unix_time_ms = now_ms, "host locked: pausing pipeline and sleeping tablet");
                             if let Some(session) = active.as_ref() {
                                 session.reconcile_pipeline(&power_coord, &events);
-                                session.send_power(PowerKind::HostLocked, &power_coord, "host-locked").await;
+                                session
+                                    .send_power(PowerKind::HostLocked, &power_coord, "host-locked")
+                                    .await;
+                                session.link.transport.sleep_tablet().await;
                             }
                         }
                     }
 
                     HostPowerSignal::Unlocked => {
                         if power_coord.on_host_unlocked(now_ms) {
-                            info!(unix_time_ms = now_ms, "host unlocked: waking tablet and resuming pipeline");
+                            info!(unix_time_ms = now_ms, "host unlocked: waking tablet and restoring display");
                             if let Some(session) = active.as_mut() {
                                 if !session.link.is_alive() {
                                     reattach_session_link(
@@ -361,7 +501,14 @@ pub async fn run(
                                     .await;
                                 }
                                 session.link.transport.wake_tablet().await;
-                                session.reconcile_pipeline(&power_coord, &events);
+                                session
+                                    .ensure_display_healthy(
+                                        &config,
+                                        &shared_placement,
+                                        &power_coord,
+                                        &events,
+                                    )
+                                    .await;
                                 session
                                     .send_power(PowerKind::HostUnlocked, &power_coord, "host-unlocked")
                                     .await;
@@ -410,7 +557,14 @@ pub async fn run(
                             session
                                 .send_power(PowerKind::HostResume, &power_coord, "host-resume")
                                 .await;
-                            session.reconcile_pipeline(&power_coord, &events);
+                            session
+                                .ensure_display_healthy(
+                                    &config,
+                                    &shared_placement,
+                                    &power_coord,
+                                    &events,
+                                )
+                                .await;
                         }
                     }
                 }
@@ -426,8 +580,19 @@ pub async fn run(
                     clock_offset_ms = power_coord.clock_offset_ms,
                     "received tablet power event on dedicated channel"
                 );
-                if let Some(session) = active.as_ref() {
-                    session.reconcile_pipeline(&power_coord, &events);
+                if let Some(session) = active.as_mut() {
+                    if power_coord.should_pause_pipeline() {
+                        session.reconcile_pipeline(&power_coord, &events);
+                    } else {
+                        session
+                            .ensure_display_healthy(
+                                &config,
+                                &shared_placement,
+                                &power_coord,
+                                &events,
+                            )
+                            .await;
+                    }
                     if matches!(kind, PowerKind::TabletWake | PowerKind::TabletUnlocked)
                         && power_coord.host_locked
                     {
@@ -440,6 +605,95 @@ pub async fn run(
         }
     }
     debug!("engine loop exited");
+}
+
+/// Opens a Mutter virtual/mirror display session and its `VideoPipeline`,
+/// wiring placement restoration and encoded-frame forwarding into `pump_tx`.
+#[allow(clippy::too_many_arguments)]
+async fn build_display_generation(
+    config: &SessionConfig,
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+    initial_placement: Option<MonitorPlacement>,
+    shared_placement: &Arc<std::sync::Mutex<Option<MonitorPlacement>>>,
+    pump_tx: &mpsc::Sender<EncodedFrame>,
+    events: &broadcast::Sender<Event>,
+) -> anyhow::Result<(
+    Arc<xs_mutter::Session>,
+    Arc<VideoPipeline>,
+    Vec<JoinHandle<()>>,
+)> {
+    let source = match (config.mode, &config.mirror_source) {
+        (DisplayMode::Mirror, Some(connector)) => CaptureSource::Monitor(connector.clone()),
+        (DisplayMode::Mirror, None) => {
+            match xs_mutter::list_monitors().await.unwrap_or_default().first() {
+                Some(c) => CaptureSource::Monitor(c.clone()),
+                None => CaptureSource::Virtual,
+            }
+        }
+        (DisplayMode::Extend, _) => CaptureSource::Virtual,
+    };
+
+    let mutter = Arc::new(
+        xs_mutter::Session::open(DisplayConfig {
+            width,
+            height,
+            refresh_rate: config.framerate as f64,
+            cursor_mode: CursorMode::Embedded,
+            source,
+        })
+        .await?,
+    );
+
+    let pin_source_size = matches!(mutter.config().source, CaptureSource::Virtual);
+    let (pipeline, mut raw_frames) = VideoPipeline::new(
+        mutter.node_id(),
+        PipelineConfig {
+            width,
+            height,
+            framerate: config.framerate,
+            bitrate_kbps,
+            pin_source_size,
+        },
+    )?;
+    pipeline.start()?;
+    let pipeline = Arc::new(pipeline);
+
+    let mut gen_tasks = Vec::new();
+    {
+        let pump_tx = pump_tx.clone();
+        gen_tasks.push(tokio::spawn(async move {
+            while let Some(frame) = raw_frames.recv().await {
+                if pump_tx.send(frame).await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    if matches!(mutter.config().source, CaptureSource::Virtual) {
+        let mutter_for_layout = Arc::clone(&mutter);
+        let shared_placement = Arc::clone(shared_placement);
+        let events_for_layout = events.clone();
+        let (place_tx, mut place_rx) = mpsc::unbounded_channel();
+
+        gen_tasks.push(tokio::spawn(async move {
+            mutter_for_layout
+                .restore_and_watch_placement(initial_placement, place_tx)
+                .await;
+        }));
+        gen_tasks.push(tokio::spawn(async move {
+            while let Some(placement) = place_rx.recv().await {
+                if let Ok(mut guard) = shared_placement.lock() {
+                    *guard = Some(placement.clone());
+                }
+                let _ = events_for_layout.send(Event::PlacementChanged(placement));
+            }
+        }));
+    }
+
+    Ok((mutter, pipeline, gen_tasks))
 }
 
 /// Reconnects the 4 USB sockets onto an existing [`Active`] session when USB
@@ -480,8 +734,8 @@ async fn reattach_session_link(
                 current_kbps,
                 config.camera_enabled,
                 &config.camera_id,
-                &session.mutter,
-                &session.pipeline,
+                &session.mutter_slot,
+                &session.pipeline_slot,
                 &session.frames_rx,
                 &session.controller,
                 &session.bitrate_tx,
@@ -575,84 +829,44 @@ async fn connect(
     );
 
     let (width, height) = virtual_size_for(hello.width, hello.height, config.scale);
+    let start_kbps = starting_bitrate(width, height, config.framerate, config.bounds);
 
     step(ConnectStep::CreatingDisplay);
-    let source = match (config.mode, &config.mirror_source) {
-        (DisplayMode::Mirror, Some(connector)) => CaptureSource::Monitor(connector.clone()),
-        (DisplayMode::Mirror, None) => {
-            match xs_mutter::list_monitors().await.unwrap_or_default().first() {
-                Some(c) => CaptureSource::Monitor(c.clone()),
-                None => CaptureSource::Virtual,
-            }
-        }
-        (DisplayMode::Extend, _) => CaptureSource::Virtual,
-    };
-
-    let mutter = Arc::new(
-        xs_mutter::Session::open(DisplayConfig {
-            width,
-            height,
-            refresh_rate: config.framerate as f64,
-            cursor_mode: CursorMode::Embedded,
-            source,
-        })
-        .await?,
-    );
+    let (video_pump_tx, video_out_rx) = mpsc::channel::<EncodedFrame>(4);
+    let frames_rx = Arc::new(Mutex::new(video_out_rx));
 
     step(ConnectStep::StartingPipeline);
-    let start_kbps = starting_bitrate(width, height, config.framerate, config.bounds);
-    let pin_source_size = matches!(mutter.config().source, CaptureSource::Virtual);
-    let (pipeline, frames) = VideoPipeline::new(
-        mutter.node_id(),
-        PipelineConfig {
-            width,
-            height,
-            framerate: config.framerate,
-            bitrate_kbps: start_kbps,
-            pin_source_size,
-        },
-    )?;
+    let (mutter, pipeline, display_generation_tasks) = build_display_generation(
+        config,
+        width,
+        height,
+        start_kbps,
+        config.placement.clone(),
+        shared_placement,
+        &video_pump_tx,
+        events,
+    )
+    .await?;
+
     let encoder_name = pipeline.encoder().human_name().to_string();
-    pipeline.start()?;
     if power_coord.should_pause_pipeline() {
         let _ = pipeline.pause();
     }
-    let pipeline = Arc::new(pipeline);
-    let frames_rx = Arc::new(Mutex::new(frames));
+
+    let mutter_slot: MutterSlot = Arc::new(RwLock::new(mutter));
+    let pipeline_slot: PipelineSlot = Arc::new(RwLock::new(pipeline));
 
     let controller = Arc::new(Mutex::new(AdaptiveController::new(
         config.bounds,
         start_kbps,
     )));
     let (bitrate_tx, mut bitrate_rx) = mpsc::unbounded_channel::<u32>();
-    let mut display_tasks = Vec::new();
-
-    if matches!(mutter.config().source, CaptureSource::Virtual) {
-        let mutter_for_layout = Arc::clone(&mutter);
-        let initial = config.placement.clone();
-        let shared_placement = Arc::clone(shared_placement);
-        let events_for_layout = events.clone();
-        let (place_tx, mut place_rx) = mpsc::unbounded_channel();
-
-        display_tasks.push(tokio::spawn(async move {
-            mutter_for_layout
-                .restore_and_watch_placement(initial, place_tx)
-                .await;
-        }));
-        display_tasks.push(tokio::spawn(async move {
-            while let Some(placement) = place_rx.recv().await {
-                if let Ok(mut guard) = shared_placement.lock() {
-                    *guard = Some(placement.clone());
-                }
-                let _ = events_for_layout.send(Event::PlacementChanged(placement));
-            }
-        }));
-    }
-
+    let mut persistent_tasks = Vec::new();
     {
-        let pipeline = Arc::clone(&pipeline);
-        display_tasks.push(tokio::spawn(async move {
+        let pipeline_slot = Arc::clone(&pipeline_slot);
+        persistent_tasks.push(tokio::spawn(async move {
             while let Some(kbps) = bitrate_rx.recv().await {
+                let pipeline = pipeline_slot.read().unwrap().clone();
                 pipeline.set_bitrate(kbps);
             }
         }));
@@ -671,8 +885,8 @@ async fn connect(
         start_kbps,
         config.camera_enabled,
         &config.camera_id,
-        &mutter,
-        &pipeline,
+        &mutter_slot,
+        &pipeline_slot,
         &frames_rx,
         &controller,
         &bitrate_tx,
@@ -683,12 +897,14 @@ async fn connect(
     .await?;
 
     Ok(Active {
-        mutter,
-        pipeline,
+        mutter_slot,
+        pipeline_slot,
+        video_pump_tx,
         frames_rx,
         controller,
         bitrate_tx,
-        display_tasks,
+        display_generation_tasks,
+        persistent_tasks,
         link,
         device_name,
         encoder_name,
@@ -714,8 +930,8 @@ async fn spawn_link(
     bitrate_kbps: u32,
     camera_enabled: bool,
     camera_id: &str,
-    mutter: &Arc<xs_mutter::Session>,
-    pipeline: &Arc<VideoPipeline>,
+    mutter_slot: &MutterSlot,
+    pipeline_slot: &PipelineSlot,
     frames_rx: &Arc<Mutex<mpsc::Receiver<EncodedFrame>>>,
     controller: &Arc<Mutex<AdaptiveController>>,
     bitrate_tx: &mpsc::UnboundedSender<u32>,
@@ -746,8 +962,6 @@ async fn spawn_link(
         )
         .await?;
 
-    // Send initial host lock/sleep + wall-clock snapshot over the independent
-    // bidirectional power channel immediately upon connecting.
     {
         let mono = monotonic_us();
         let initial_ev = power_coord.make_host_event(mono, "initial-sync");
@@ -771,8 +985,11 @@ async fn spawn_link(
             .await?;
     }
 
-    if !pipeline.is_paused() {
-        pipeline.request_keyframe();
+    {
+        let current_pipeline = pipeline_slot.read().unwrap().clone();
+        if !current_pipeline.is_paused() {
+            current_pipeline.request_keyframe();
+        }
     }
 
     if camera_enabled {
@@ -876,7 +1093,7 @@ async fn spawn_link(
     // --- touch injection: coalesces back-to-back motion per finger -------
     let (touch_tx, mut touch_rx) = mpsc::unbounded_channel::<TouchEvent>();
     {
-        let mutter = Arc::clone(mutter);
+        let mutter_slot = Arc::clone(mutter_slot);
         tasks.push(tokio::spawn(async move {
             let mut batch: Vec<TouchEvent> = Vec::with_capacity(16);
             while let Some(first) = touch_rx.recv().await {
@@ -884,6 +1101,11 @@ async fn spawn_link(
                 push_coalesced_touch(&mut batch, first);
                 while let Ok(next) = touch_rx.try_recv() {
                     push_coalesced_touch(&mut batch, next);
+                }
+
+                let mutter = mutter_slot.read().unwrap().clone();
+                if mutter.is_closed() {
+                    continue;
                 }
 
                 for touch in batch.drain(..) {
@@ -903,8 +1125,15 @@ async fn spawn_link(
                         }
                         TouchAction::Up => mutter.touch_up(touch.slot).await,
                     };
-                    if let Err(e) = result {
-                        warn!(error = %e, "touch injection failed");
+                    match result {
+                        Ok(()) => {}
+                        Err(xs_mutter::Error::SessionClosed) => {
+                            debug!("ignoring touch on compositor-closed session");
+                            break;
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "touch injection failed");
+                        }
                     }
                 }
             }
@@ -914,16 +1143,17 @@ async fn spawn_link(
     // --- control in: touch dispatch, RFI, stats and pongs ----------------
     {
         let events = events.clone();
-        let pipeline_for_rfi = Arc::clone(pipeline);
-        let stats_source = Arc::clone(pipeline.stats());
+        let pipeline_slot = Arc::clone(pipeline_slot);
         let controller = Arc::clone(controller);
         let rtt_us = Arc::clone(&rtt_us);
         let bitrate_tx = bitrate_tx.clone();
         let alive = Arc::clone(&alive);
 
         tasks.push(tokio::spawn(async move {
+            let mut prev_pipeline = pipeline_slot.read().unwrap().clone();
             let mut last_encoded = 0u64;
-            let mut last_dropped = 0u64;
+            let mut last_host_dropped = 0u64;
+            let mut last_device_dropped: Option<u64> = None;
             let mut last_bytes = 0u64;
             let mut smoothed_fps = 0.0f64;
             let mut last_sample_at = Instant::now();
@@ -939,9 +1169,17 @@ async fn spawn_link(
                     }
                 };
 
+                let current_pipeline = pipeline_slot.read().unwrap().clone();
+                if !Arc::ptr_eq(&current_pipeline, &prev_pipeline) {
+                    prev_pipeline = Arc::clone(&current_pipeline);
+                    last_encoded = 0;
+                    last_host_dropped = 0;
+                    last_bytes = 0;
+                }
+
                 match frame.channel() {
                     Channel::Touch => {
-                        if pipeline_for_rfi.is_paused() {
+                        if current_pipeline.is_paused() {
                             continue;
                         }
                         let Some(touch) = TouchEvent::decode(&frame.payload) else {
@@ -957,7 +1195,7 @@ async fn spawn_link(
                     }
 
                     Channel::Control if frame.header.kind == ControlKind::Rfi as u8 => {
-                        if pipeline_for_rfi.is_paused() {
+                        if current_pipeline.is_paused() {
                             continue;
                         }
                         let now = Instant::now();
@@ -967,12 +1205,12 @@ async fn spawn_link(
                                 last_good_pts_us = frame.header.pts_us,
                                 "RFI received from tablet; requesting immediate IDR"
                             );
-                            pipeline_for_rfi.request_keyframe();
+                            current_pipeline.request_keyframe();
                         }
                     }
 
                     Channel::Control if frame.header.kind == ControlKind::Stats as u8 => {
-                        if pipeline_for_rfi.is_paused() {
+                        if current_pipeline.is_paused() {
                             continue;
                         }
                         let Ok(device) = serde_json::from_slice::<xs_proto::Stats>(&frame.payload)
@@ -981,7 +1219,7 @@ async fn spawn_link(
                         };
 
                         let now = Instant::now();
-                        let (encoded, dropped, bytes) = stats_source.snapshot();
+                        let (encoded, host_dropped, bytes) = current_pipeline.stats().snapshot();
 
                         let elapsed = now.duration_since(last_sample_at).as_secs_f64().max(0.001);
                         last_sample_at = now;
@@ -994,27 +1232,34 @@ async fn spawn_link(
                             smoothed_fps * 0.4 + inst_fps * 0.6
                         };
 
-                        let total_dropped = dropped + device.frames_dropped;
+                        let host_drop_delta = host_dropped.saturating_sub(last_host_dropped);
+                        last_host_dropped = host_dropped;
+                        let dev_drop_delta = match last_device_dropped {
+                            Some(prev) => device.frames_dropped.saturating_sub(prev),
+                            None => 0,
+                        };
+                        last_device_dropped = Some(device.frames_dropped);
+                        let dropped_delta = host_drop_delta + dev_drop_delta;
+
                         let rtt = Duration::from_micros(rtt_us.load(Ordering::Relaxed));
                         let sample = HealthSample {
                             decode_queue_depth: device.decode_queue_depth,
-                            dropped_delta: total_dropped.saturating_sub(last_dropped),
+                            dropped_delta,
                             rtt,
                         };
-                        last_dropped = total_dropped;
 
                         if sample.dropped_delta > 0
                             && last_rfi_at.is_none_or(|t| now.duration_since(t) >= MIN_RFI_INTERVAL)
                         {
                             last_rfi_at = Some(now);
-                            pipeline_for_rfi.request_keyframe();
+                            current_pipeline.request_keyframe();
                         }
 
                         debug!(
                             queue = sample.decode_queue_depth,
                             drops = sample.dropped_delta,
                             rtt_ms = sample.rtt.as_millis() as u64,
-                            host_dropped = dropped,
+                            host_dropped,
                             device_dropped = device.frames_dropped,
                             encoded,
                             "health sample"
@@ -1035,7 +1280,7 @@ async fn spawn_link(
                             fps: smoothed_fps,
                             latency_ms: rtt.as_secs_f64() * 1000.0,
                             frames_encoded: encoded,
-                            frames_dropped: total_dropped,
+                            frames_dropped: host_dropped + device.frames_dropped,
                             decode_queue_depth: device.decode_queue_depth,
                         }));
                     }

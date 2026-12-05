@@ -141,6 +141,7 @@ impl Transport {
         if let Some(apk) = apk {
             ensure_app_installed(&adb, &device.serial, apk, apk_version).await?;
         }
+        adb.enable_sleep_admin(&device.serial).await;
 
         // Forward first: the app needs somewhere to be reached even though it is
         // the one listening.
@@ -188,6 +189,7 @@ impl Transport {
         if let Some(apk) = apk {
             ensure_app_installed(&adb, &device.serial, apk, apk_version).await?;
         }
+        adb.enable_sleep_admin(&device.serial).await;
         adb.forward(&device.serial, ports::CONTROL, sockets::CONTROL)
             .await?;
         adb.forward(&device.serial, ports::VIDEO, sockets::VIDEO)

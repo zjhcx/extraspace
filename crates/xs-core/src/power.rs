@@ -92,6 +92,7 @@ impl PowerCoordinator {
             return false;
         }
         self.host_locked = true;
+        self.tablet_sleeping = true;
         self.last_host_event_ms = now_ms;
         true
     }

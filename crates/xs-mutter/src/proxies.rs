@@ -116,6 +116,9 @@ pub trait RemoteDesktopSession {
     #[zbus(property)]
     fn session_id(&self) -> zbus::Result<String>;
 
+    #[zbus(signal)]
+    fn closed(&self) -> zbus::Result<()>;
+
     // --- input injection -------------------------------------------------
     // `stream` is the stream's object path *as a string*; coordinates are
     // relative to that stream, so they land on the virtual monitor with no

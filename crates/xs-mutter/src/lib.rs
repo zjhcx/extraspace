@@ -17,6 +17,8 @@
 //! owning peer disconnects, so [`Session`] holds its `Connection`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -58,6 +60,9 @@ pub enum Error {
 
     #[error("mutter reports no touchscreen support (SupportedDeviceTypes = {0:#b})")]
     NoTouchSupport(u32),
+
+    #[error("mutter remote-desktop session was closed by the compositor (e.g. screen lock)")]
+    SessionClosed,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -117,7 +122,10 @@ pub struct Session {
     // Atomic rather than a bool so the session can be shared behind an `Arc` --
     // the touch task and the teardown path both need it, and neither can take
     // ownership.
-    stopped: std::sync::atomic::AtomicBool,
+    stopped: Arc<AtomicBool>,
+    /// Set when Mutter forcibly reaps the session (e.g. GNOME `inhibit_remote_access`
+    /// when the lock screen activates).
+    closed_by_compositor: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -202,6 +210,7 @@ impl Session {
         // 4. Subscribe before starting, or the signal can arrive before we listen.
         let stream = ScreenCastStreamProxy::new(&conn, stream_path.clone()).await?;
         let mut added = stream.receive_pipe_wire_stream_added().await?;
+        let rd_closed = rd_session.receive_closed().await.ok();
 
         // 5. Start from the remote-desktop side; the linked screen-cast starts with it.
         rd_session.start().await?;
@@ -213,6 +222,20 @@ impl Session {
                 return Err(Error::NegotiationTimeout);
             }
         };
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let closed_by_compositor = Arc::new(AtomicBool::new(false));
+        if let Some(mut closed_stream) = rd_closed {
+            let stopped_flag = Arc::clone(&stopped);
+            let closed_flag = Arc::clone(&closed_by_compositor);
+            tokio::spawn(async move {
+                if closed_stream.next().await.is_some() {
+                    closed_flag.store(true, Ordering::SeqCst);
+                    stopped_flag.store(true, Ordering::SeqCst);
+                    info!("mutter closed the remote-desktop session (screen lock / inhibit)");
+                }
+            });
+        }
 
         info!(
             node_id,
@@ -230,8 +253,42 @@ impl Session {
             node_id,
             config,
             pre_existing_virtual,
-            stopped: std::sync::atomic::AtomicBool::new(false),
+            stopped,
+            closed_by_compositor,
         })
+    }
+
+    /// Whether the underlying Mutter `RemoteDesktop.Session` object is still
+    /// exported and active on the session bus.
+    ///
+    /// GNOME Shell's `inhibit_remote_access()` forcibly closes all `RemoteDesktop`
+    /// and `ScreenCast` sessions when locking the screen; probing an uncached
+    /// property here guarantees unlock/resume detects a reaped session even if the
+    /// `Closed` signal raced with wakeup.
+    pub async fn is_alive(&self) -> bool {
+        if self.stopped.load(Ordering::SeqCst) || self.closed_by_compositor.load(Ordering::SeqCst) {
+            return false;
+        }
+        let ok = self
+            .conn
+            .call_method(
+                Some("org.gnome.Mutter.RemoteDesktop"),
+                self.remote_desktop.inner().path(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.gnome.Mutter.RemoteDesktop.Session", "SessionId"),
+            )
+            .await
+            .is_ok();
+        if !ok {
+            self.closed_by_compositor.store(true, Ordering::SeqCst);
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+        ok
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed) || self.closed_by_compositor.load(Ordering::Relaxed)
     }
 
     /// PipeWire node id to feed to `pipewiresrc path=...`.
@@ -275,7 +332,6 @@ impl Session {
     /// Takes `&self` so it works through an `Arc`, and is idempotent -- calling
     /// it twice, or after a drop-triggered teardown, is harmless.
     pub async fn close(&self) -> Result<()> {
-        use std::sync::atomic::Ordering;
         if self.stopped.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -283,10 +339,18 @@ impl Session {
         // session; calling ScreenCast.Session.Stop directly is rejected.
         if let Err(e) = self.remote_desktop.stop().await {
             debug!(error = %e, "RemoteDesktop.Stop failed, trying ScreenCast.Stop");
-            self.screen_cast.stop().await?;
+            let _ = self.screen_cast.stop().await;
         }
         info!("virtual monitor removed");
         Ok(())
+    }
+
+    fn check_open(&self) -> Result<()> {
+        if self.is_closed() {
+            Err(Error::SessionClosed)
+        } else {
+            Ok(())
+        }
     }
 
     // --- input -----------------------------------------------------------
@@ -294,21 +358,49 @@ impl Session {
     // virtual monitor directly.
 
     pub async fn touch_down(&self, slot: u32, x: f64, y: f64) -> Result<()> {
-        self.remote_desktop
+        self.check_open()?;
+        if let Err(e) = self
+            .remote_desktop
             .notify_touch_down(&self.stream_path, slot, x, y)
-            .await?;
+            .await
+        {
+            if is_unknown_object(&e) {
+                self.closed_by_compositor.store(true, Ordering::SeqCst);
+                self.stopped.store(true, Ordering::SeqCst);
+                return Err(Error::SessionClosed);
+            }
+            return Err(e.into());
+        }
         Ok(())
     }
 
     pub async fn touch_motion(&self, slot: u32, x: f64, y: f64) -> Result<()> {
-        self.remote_desktop
+        self.check_open()?;
+        if let Err(e) = self
+            .remote_desktop
             .notify_touch_motion(&self.stream_path, slot, x, y)
-            .await?;
+            .await
+        {
+            if is_unknown_object(&e) {
+                self.closed_by_compositor.store(true, Ordering::SeqCst);
+                self.stopped.store(true, Ordering::SeqCst);
+                return Err(Error::SessionClosed);
+            }
+            return Err(e.into());
+        }
         Ok(())
     }
 
     pub async fn touch_up(&self, slot: u32) -> Result<()> {
-        self.remote_desktop.notify_touch_up(slot).await?;
+        self.check_open()?;
+        if let Err(e) = self.remote_desktop.notify_touch_up(slot).await {
+            if is_unknown_object(&e) {
+                self.closed_by_compositor.store(true, Ordering::SeqCst);
+                self.stopped.store(true, Ordering::SeqCst);
+                return Err(Error::SessionClosed);
+            }
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -341,13 +433,18 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.stopped.load(Ordering::SeqCst) {
             return;
         }
         // Best effort: we cannot await here. Dropping the connection also makes
         // mutter reap the session, so the monitor does go away either way.
         debug!("Session dropped without close(); relying on peer disconnect");
     }
+}
+
+fn is_unknown_object(err: &zbus::Error) -> bool {
+    let text = err.to_string();
+    text.contains("UnknownMethod") || text.contains("UnknownObject")
 }
 
 /// A remote-desktop session with no screen cast attached, for injecting input
