@@ -4,7 +4,7 @@
 
 **Turn an Android tablet into a real second monitor for GNOME — over USB, with touch.**
 
-[![CI](https://github.com/Tymonoman/extraspace/actions/workflows/ci.yml/badge.svg)](https://github.com/Tymonoman/extraspace/actions/workflows/ci.yml)
+[![CI](https://github.com/zjhcx/extraspace/actions/workflows/ci.yml/badge.svg)](https://github.com/zjhcx/extraspace/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![GNOME](https://img.shields.io/badge/GNOME-46%2B-4A86CF.svg)](https://www.gnome.org)
@@ -169,7 +169,7 @@ failing with something cryptic.
 ### 2. Set up the computer
 
 ```bash
-git clone https://github.com/Tymonoman/extraspace
+git clone https://github.com/zjhcx/extraspace
 cd extraspace
 ./scripts/setup.sh
 ```
@@ -182,7 +182,7 @@ you would rather see what it intends to do — that needs no privileges at all.
 ### 3. Get the companion app onto the tablet
 
 Download `extraspace.apk` from the
-[latest release](https://github.com/Tymonoman/extraspace/releases), then point
+[latest release](https://github.com/zjhcx/extraspace/releases), then point
 Extraspace at it once:
 
 ```bash

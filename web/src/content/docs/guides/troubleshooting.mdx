@@ -1,0 +1,67 @@
+---
+title: 常见问题排查
+description: 解决平板无法检测、缺少 H.264 编码器、虚拟摄像头不显示或黑屏等常见问题。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+## 显示“未检测到平板（No tablet found）”
+
+1. 在终端中检查 adb 是否识别到设备：
+   ```bash
+   adb devices
+   ```
+2. **如果列表为空**：
+   - 确认平板已开启 **开发者选项 → USB 调试**。
+   - 更换一根确认支持数据传输的 USB 线——市面上大量充电线没有数据线芯，能充电但无法建立 adb 连接。
+3. **如果状态显示 `unauthorized`**：
+   - 解锁平板屏幕，在弹出的 **允许 USB 调试吗？** 对话框中勾选“一律允许”并点击 **允许**。
+4. **如果你在使用实验性局域网 TCP 回退**：
+   - 确保平板端 Extraspace 应用处于打开等待状态，且与电脑位于同一 Wi-Fi / 局域网；
+   - 如果路由器拦截了 UDP 广播（端口 `27187`），请在 **设置** 中手动填入平板等待界面显示的 IP 地址；
+   - 确认防火墙放行了 TCP 端口 `27183–27186`。
+
+## 报错“no usable H.264 encoder”
+
+系统缺少可用的 GStreamer H.264 编码插件。请运行环境配置脚本：
+
+```bash
+./scripts/setup.sh
+```
+
+或根据发行版手动安装以下任一插件包（Fedora 示例）：
+
+- `gstreamer1-plugins-bad-free`（提供 VA-API 硬件编码器 `vah264enc` / `vah264lpenc`）
+- `gstreamer1-plugins-ugly`（提供软件编码器 `x264enc`）
+- `gstreamer1-plugin-openh264`（提供软件编码器 `openh264enc`）
+
+## 找不到虚拟摄像头 `/dev/video10`
+
+1. 运行 `./scripts/setup.sh` 自动安装并配置持久化 `v4l2loopback` 设备 `/dev/video10`。
+2. 请注意：配置中的 `exclusive_caps=1` 是有意设计的——在**未开启“平板摄像头”推流之前**，`/dev/video10` 会对浏览器和会议软件保持隐藏，避免污染摄像头选择列表。请先在 Extraspace 中开启 **平板摄像头**，再刷新应用中的摄像头列表。
+
+## 平板一直黑屏
+
+在电脑端查看平板应用的实时日志：
+
+```bash
+adb logcat -s extraspace
+```
+
+如果两端协议版本不匹配，主机端和平板端都会给出明确的报错信息（通常是平板端 APK 版本过旧，可在 USB 连接下由主机自动升级，或手动安装最新 APK）。
+
+## 获取详细调试日志
+
+如果遇到上述列表之外的问题，欢迎在提交 Issue 时附上主机端调试日志与环境检查报告：
+
+```bash
+# 1. 环境与硬件状态检查
+./scripts/setup.sh --check
+
+# 2. 开启详细调试日志运行主机端
+RUST_LOG=debug extraspace
+```
+
+<Aside type="tip">
+在提交 Issue 时，请尽量注明你的 **GNOME 版本**、**Linux 发行版** 以及 **Android 平板型号与系统版本**。
+</Aside>

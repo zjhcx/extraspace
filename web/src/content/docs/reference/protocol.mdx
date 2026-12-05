@@ -1,0 +1,101 @@
+---
+title: 通信协议参考
+description: Extraspace 二进制线协议（xs-proto / Protocol.kt）帧格式、端口定义与消息类型说明。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Extraspace 的二进制协议由 Rust 端的 `crates/xs-proto` 与 Android 端的 `Protocol.kt` 共同维护，当前协议版本为 **`PROTOCOL_VERSION = 2`**。
+
+<Aside type="caution">
+修改 `xs-proto` 中的帧结构或消息定义时，必须同步更新 `android/.../Protocol.kt`。双方在首帧都会校验魔数 `MAGIC` 与 `protocol_version`，不一致时会立即报错断开，不会静默损坏流。
+</Aside>
+
+## 默认端口分配
+
+端口紧邻 scrcpy（`27183`）排布，既可通过 `adb forward` 经 USB 转发，也可在开启实验性 TCP 回退时直接通过局域网访问：
+
+| 常量 | 端口 | 协议 | 说明 |
+|---|---|---|---|
+| `ports::CONTROL` | `27183` | TCP | 控制信令（JSON）与多点触控事件（二进制） |
+| `ports::VIDEO` | `27184` | TCP | 主机 → 平板 H.264 桌面视频流 |
+| `ports::CAMERA` | `27185` | TCP | 平板 → 主机 H.264 摄像头视频流 |
+| `ports::POWER` | `27186` | TCP | 双向锁屏 / 休眠 / 唤醒电源状态同步 |
+| `ports::DISCOVERY` | `27187` | UDP | 局域网自动发现广播（请求载荷：`XSPA_DISCOVER`） |
+
+## 通用帧头（20 字节，小端序）
+
+每条通道上的每一帧都以固定 20 字节的帧头开头，单帧最大载荷限制为 **16 MiB**（`MAX_PAYLOAD = 16 * 1024 * 1024`）：
+
+```text
+Offset  Size  Field    Type  Description
+0..4    4     magic    u32   固定魔数 0x4150_5358（小端 ASCII 为 "XSPA"）
+4       1     channel  u8    逻辑通道编号（Channel）
+5       1     kind     u8    消息类型（按通道各自解释）
+6..8    2     flags    u16   帧标志位掩码（Flags）
+8..12   4     len      u32   后续载荷字节长度
+12..20  8     pts_us   u64   呈现时间戳（微秒）
+```
+
+### 通道编号（`Channel`）
+
+| 值 | 名称 | 说明 |
+|---|---|---|
+| `0` | `Control` | JSON 编码的控制消息 |
+| `1` | `Touch` | 固定 21 字节二进制触控事件 |
+| `2` | `VideoDown` | 下行 H.264 桌面画面帧 |
+| `3` | `CameraUp` | 上行 H.264 摄像头画面帧 |
+| `4` | `Power` | 独立电源 / 锁屏 / 休眠生命周期消息（JSON） |
+
+### 帧标志位（`flags`）
+
+| 标志位 | 值 | 说明 |
+|---|---|---|
+| `KEYFRAME` | `1 << 0` | 该视频/摄像头帧为 IDR 关键帧 |
+| `CODEC_CONFIG` | `1 << 1` | 载荷为编解码配置数据（SPS/PPS），非显示帧 |
+| `INTRA_REFRESH` | `1 << 2` | 帧携带滚动帧内刷新宏块 |
+| `DISCONTINUITY` | `1 << 3` | 发送前发生过一帧或多帧丢弃 |
+
+## Control 通道消息（`ControlKind`）
+
+`Control` 通道消息频率低、体积小，载荷采用可读 JSON 编码：
+
+| `kind` | 名称 | 方向 | 说明 |
+|---|---|---|---|
+| `0` | `Hello` | 平板 → 主机 | 首条握手消息：上报协议版本、设备名、Android 版本、原生分辨率、DPI、刷新率及可用摄像头列表 |
+| `1` | `VideoConfig` | 主机 → 平板 | 通知即将开始推流的分辨率、帧率、码率及编解码器（`"h264"`） |
+| `2` | `Stats` | 平板 → 主机 | 周期性上报解码队列深度、解码/丢弃帧数与渲染时间戳，驱动自适应码率 |
+| `3` | `CameraControl` | 主机 → 平板 | 开启或关闭指定摄像头的推流及目标分辨率/码率 |
+| `4` | `Ping` | 双向 | 链路探活与 RTT 测量（携带 `pts_us`） |
+| `5` | `Pong` | 双向 | 原样回显 `Ping` 的 `pts_us` |
+| `6` | `Error` | 双向 | 致命错误通知，随后关闭连接 |
+| `7` | `Rfi` | 平板 → 主机 | 参考帧失效请求（Reference Frame Invalidation），`pts_us` 为最后正常帧时间戳 |
+| `8` | `TouchControl` | 主机 → 平板 | 动态开启或关闭平板触控输入转发 |
+
+## Touch 通道载荷（21 字节二进制）
+
+多点触控事件每根手指可达 120 Hz，为避免 JSON 解析开销，采用定长 21 字节小端序二进制编码：
+
+```text
+Offset  Size  Field   Type  Description
+0       1     action  u8    0 = Down, 1 = Motion, 2 = Up
+1..5    4     slot    u32   多点触控手指槽位 ID
+5..13   8     x       f64   视频流坐标系 X（支持亚像素精度）
+13..21  8     y       f64   视频流坐标系 Y（支持亚像素精度）
+```
+
+## Power 通道消息（`PowerKind`）
+
+运行在独立端口 `27186`，每帧附带 `PowerEvent` JSON 载荷（含 `unix_time_ms`、`monotonic_us`、`locked`、`sleeping`、`allow_sleep`、`reason`）：
+
+| `kind` | 名称 | 说明 |
+|---|---|---|
+| `0` | `StateSync` | 初始或周期性完整状态快照 |
+| `1` | `HostLocked` | 主机锁屏（GStreamer 暂停，保留虚拟显示器） |
+| `2` | `HostUnlocked` | 主机解锁（恢复推流） |
+| `3` | `HostSuspend` | 主机进入系统挂起，平板同步休眠 |
+| `4` | `HostResume` | 主机从挂起唤醒 |
+| `5` | `TabletSleep` | 平板熄屏/待机 |
+| `6` | `TabletWake` | 平板亮屏唤醒 |
+| `7` | `TabletLocked` | 平板锁屏 |
+| `8` | `TabletUnlocked` | 平板解锁（`ACTION_USER_PRESENT`） |

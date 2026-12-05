@@ -1,0 +1,91 @@
+---
+title: 开发与贡献指南
+description: 了解 Extraspace 的 Rust 工作区结构、无平板本地调试方法、环境变量、PR 规范与项目路线图。
+---
+
+## 工作区结构
+
+Extraspace 是一个基于 Rust 2021（MSRV 1.85+）的 Cargo Workspace，配合 `android/` 目录下的 Kotlin 配套应用：
+
+| Crate | 职责说明 |
+|---|---|
+| `xs-proto` | 主机端与 Android 端（`Protocol.kt`）共享的二进制通信协议（`control`、`video`、`camera`、`power`） |
+| `xs-mutter` | 通过 D-Bus 管理虚拟显示器、`DisplayConfig` 布局持久化与输入事件注入 |
+| `xs-video` | PipeWire 画面采集 → VA-API / 软件 H.264 编码与零重排 SPS VUI 改写 |
+| `xs-transport` | USB（`adb`）与实验性局域网 TCP 传输、UDP 自动发现、分帧 Socket |
+| `xs-camera` | H.264 摄像头流解码（VA-API 或软解）并写入 `/dev/video10` |
+| `xs-core` | 会话状态机编排、自适应码率控制、RFI 丢帧恢复、锁屏/休眠电源协同 |
+| `xs-ui` | GTK4 / libadwaita 桌面前端、`StatusNotifierItem` 系统托盘、实时多语言（i18n） |
+
+> **架构约定**：整个工作区只有 `xs-mutter` 会直接调用 mutter 的私有 D-Bus API；如果未来 GNOME 版本调整了接口，受影响的改动会被严格隔离在这一个 crate 内。
+
+## 无平板环境下的本地调试
+
+除平板侧 `MediaCodec` 硬解与 USB 物理层外，主机端整条流水线都可以在单台 GNOME Wayland 电脑上完整运行和测试：
+
+```bash
+# 1. 运行纯单元测试（无需任何硬件或 GNOME）
+cargo test --workspace
+
+# 2. 使用模拟平板端到端验证完整主机端流水线
+cargo run -p xs-core --example fake_tablet
+
+# 3. 单独验证画面采集与 H.264 编码（输出到 /tmp/extraspace-capture.h264）
+cargo run -p xs-video --example capture_test
+
+# 4. 单独测试 mutter 虚拟显示器创建（持续 5 秒后自动销毁）
+cargo run -p xs-mutter --example virtual_monitor
+```
+
+`fake_tablet` 会监听本地 `27183/27184/27185/27186` 端口，完成握手、消费视频流、发送触控事件并上报解码健康度，覆盖会话编排、虚拟显示器、PipeWire 采集、编码、分帧传输、触控注入以及自适应码率上探的完整闭环。
+
+## 构建 Android 配套应用
+
+```bash
+cd android
+./gradlew assembleRelease
+```
+
+构建完成后，直接运行 `cargo run` 会自动发现 `android/app/build/outputs/apk/release/app-release.apk` 并推送到已连接的平板。
+
+## 环境变量与命令行参数
+
+| 名称 | 类型 | 说明 |
+|---|---|---|
+| `EXTRASPACE_APK` | 环境变量 | 手动指定配套 `extraspace.apk` 路径（优先级高于本地构建产物与系统安装路径） |
+| `EXTRASPACE_FAKE_TABLET=1` | 环境变量 | 使用本地回环模拟平板后端进行联调 |
+| `RUST_LOG` | 环境变量 | 控制 `tracing` 日志级别（例如 `RUST_LOG=debug`） |
+| `--tray` / `--minimized` | 命令行参数 | 启动时直接隐藏驻留到系统托盘 |
+
+## 提交 PR 前的检查
+
+CI 会严格执行以下检查（且将 Clippy 警告视为错误），建议提交前在本地先行验证：
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets
+cargo test --workspace
+```
+
+### 代码风格偏好
+
+- **注释解释“为什么”而非“做什么”**：例如记录 `vulkanh264enc` 忽略码率或 `adb forward` 的连接行为，避免后人重复踩坑。
+- **优先编写可复现缺陷的单元测试**：例如自适应码率控制器保持纯逻辑与完整单元测试覆盖，无需真机即可验证。
+
+## 路线图
+
+- [x] VA-API GPU 硬件编码（`vah264enc` / `vah264lpenc`）与摄像头硬件解码（`vah264dec`）
+- [x] 虚拟显示器跨会话排列位置与旋转方向记忆
+- [x] 主机与平板双向锁屏 / 休眠电源同步
+- [x] 系统托盘后台常驻与多语言界面实时切换（简中 / 繁中 / EN / 日本語）
+- [x] 实验性局域网 Wi-Fi / TCP 回退传输与 UDP 自动发现
+- [ ] 键盘输入透传（`NotifyKeyboardKeycode` — 底层通道已就绪）
+- [ ] 支持主动式电容笔压感与倾斜（Stylus）
+- [ ] 将电脑音频转发至平板扬声器
+- [ ] 将平板麦克风映射为 PipeWire 音频源
+- [ ] 摄像头进阶控制：点击对焦、闪光灯补光、变焦
+- [ ] 实时跟随平板横竖屏旋转
+
+## 开源许可
+
+本项目基于 **GPL-3.0-or-later** 许可证开源。主力软件编码器 x264 本身采用 GPL 许可，统一使用 GPLv3 可以让分发与授权义务保持清晰明确。

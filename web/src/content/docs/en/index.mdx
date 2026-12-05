@@ -1,0 +1,90 @@
+---
+title: Extraspace
+description: Turn an Android tablet into a real second monitor for GNOME Wayland — over USB, with touch and webcam passthrough.
+template: splash
+hero:
+  title: Extraspace
+  tagline: Turn an Android tablet into a real second monitor for GNOME — over USB, with multi-touch and webcam passthrough.
+  image:
+    file: ../../../assets/demo.gif
+    alt: Extraspace running on an Android tablet
+  actions:
+    - text: Getting Started
+      link: /en/guides/getting-started/
+      icon: right-arrow
+    - text: How It Works
+      link: /en/architecture/overview/
+      icon: open-book
+      variant: secondary
+    - text: GitHub
+      link: https://github.com/zjhcx/extraspace
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+<div class="xs-badges">
+  <span class="xs-badge">GNOME 46+ / Wayland-native</span>
+  <span class="xs-badge">Rust 1.85+</span>
+  <span class="xs-badge">Android 11+ (API 30)</span>
+  <span class="xs-badge">USB ~1 ms RTT</span>
+  <span class="xs-badge">GPL-3.0-or-later</span>
+</div>
+
+Extraspace makes your Android tablet appear in **Settings → Displays** as a **genuine monitor**. Not a screen-share window, not a VNC session — a real output you can drag windows onto, arrange, and give its own workspaces.
+
+```text
+┌──────────────────────────┐    USB (default)    ┌────────────────────────┐
+│  GNOME / Wayland         │   or LAN TCP (opt)  │  Android tablet        │
+│                          │◄───────────────────►│                        │
+│  ┌────────┐  ┌────────┐  │                     │   ┌────────────────┐   │
+│  │  DP-3  │  │ HDMI-1 │  │                     │   │   Meta-0       │   │
+│  └────────┘  └────────┘  │                     │   │  "Virtual      │   │
+│  ┌────────────────────┐  │                     │   │   remote       │   │
+│  │      Meta-0        │──┼────── video ────────┼──►│   monitor"     │   │
+│  │  (the tablet)      │◄─┼────── touch ────────┼───│                │   │
+│  └────────────────────┘  │◄───── power ───────►│   └────────────────┘   │
+│  /dev/video10 ◄──────────┼─────── cam ─────────┼───  camera             │
+└──────────────────────────┘                     └────────────────────────┘
+```
+
+## Key Features
+
+<CardGrid stagger>
+  <Card title="Real Virtual Monitor" icon="laptop">
+    Uses mutter's native <code>RecordVirtual</code> and <code>RemoteDesktop</code> D-Bus APIs — no DisplayLink drivers or EVDI kernel modules required, with automatic layout &amp; rotation persistence.
+  </Card>
+  <Card title="Ultra-Low-Latency USB" icon="rocket">
+    Runs over a USB cable by default with no network, cloud, or account. Measured at <strong>47 ms</strong> first frame, <strong>~1 ms</strong> round trip, and decoder queue steady at <strong>0</strong> — with optional LAN TCP fallback.
+  </Card>
+  <Card title="Hardware Encoding & Adaptive Bitrate" icon="setting">
+    Automatically uses VA-API GPU encoding (<code>vah264enc</code> / <code>vah264lpenc</code>) and falls back to <code>x264enc</code> / <code>openh264enc</code>. Zero-reorder SPS VUI rewriting and RFI recovery keep latency minimal.
+  </Card>
+  <Card title="Multi-Touch & Virtual Webcam" icon="puzzle">
+    Multi-touch coordinates map directly to the virtual monitor, while the tablet's camera is exposed to Linux as <code>/dev/video10</code> for Firefox, Zoom, OBS, and Cheese.
+  </Card>
+  <Card title="Power Sync & System Tray" icon="moon">
+    Pauses capture and sleeps/wakes the tablet in sync with host lock/suspend. Supports native <code>StatusNotifierItem</code> tray mode and <code>--tray</code> background startup.
+  </Card>
+  <Card title="Live Multi-Language UI" icon="translate">
+    Both the GTK4 / libadwaita desktop app and the Android companion app include English, 简体中文, 繁體中文, and 日本語 with instant live switching.
+  </Card>
+</CardGrid>
+
+## Current Status
+
+Verified end to end on real hardware (GNOME Shell 50.3 driving a Telekom T Tablet / Android 15 over USB):
+
+| Piece | State | Details |
+|---|---|---|
+| Virtual monitor creation & teardown | **Working** | Native 1:1 panel resolution alongside physical outputs |
+| Monitor layout persistence | **Working** | Remembers edge placement, offset, rotation and scale |
+| Capture → H.264 encode | **Working** | VA-API GPU (`vah264enc` / `vah264lpenc`), `x264enc`, or `openh264enc` |
+| USB transport & APK auto-push | **Working** | Automatic version check and silent upgrade on every connect |
+| LAN TCP fallback & UDP discovery | **Experimental** | Opt-in fallback when USB is unplugged |
+| Tablet-side decode & display | **Working** | Zero-reorder `MediaCodec` + SPS VUI rewrite + RFI recovery |
+| Touch → virtual monitor input | **Working** | Exact multi-touch coordinate mapping (toggleable) |
+| Camera → `/dev/video10` | **Working** | 1920×1080 V4L2 webcam (VA-API or software decode) |
+| Power & lock sync | **Working** | Dedicated `Power` channel syncing lock/suspend/wake |
+| Keyboard, stylus, audio | **Planned** | See [Roadmap](/en/reference/development/#roadmap) |

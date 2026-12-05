@@ -1,0 +1,58 @@
+---
+title: Troubleshooting
+description: Solutions for common Extraspace issues including USB detection, missing H.264 encoders, virtual webcam visibility, and black screens.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+## "No tablet found"
+
+1. Check `adb devices` in a terminal:
+   ```bash
+   adb devices
+   ```
+2. **If the list is empty**:
+   - Confirm **Developer options → USB debugging** is turned on.
+   - Try a different USB cable — many cables are charge-only and carry no data wires.
+3. **If it says `unauthorized`**:
+   - Unlock the tablet and accept the **Allow USB debugging?** dialog.
+4. **If you enabled experimental LAN TCP fallback**:
+   - Keep Extraspace open on the tablet on the same Wi-Fi / LAN;
+   - If your router blocks UDP broadcast (`27187`), enter the IP address shown on the tablet's waiting screen in **Settings**;
+   - Ensure your firewall allows TCP ports `27183–27186`.
+
+## "Something went wrong: no usable H.264 encoder"
+
+Run `./scripts/setup.sh`, or install one of the following GStreamer plugin packages (Fedora package names shown):
+
+- `gstreamer1-plugins-bad-free` (provides VA-API hardware encoder `vah264enc` / `vah264lpenc`)
+- `gstreamer1-plugins-ugly` (provides software encoder `x264enc`)
+- `gstreamer1-plugin-openh264` (provides software encoder `openh264enc`)
+
+## The virtual camera does not appear
+
+1. Run `./scripts/setup.sh` to create a persistent `/dev/video10` device.
+2. Note that `exclusive_caps=1` deliberately hides `/dev/video10` from browsers and video-conferencing apps while nothing is feeding it. It only appears once **Tablet Camera** streaming is active.
+
+## The tablet shows a black screen
+
+Inspect the Android companion app logs over USB:
+
+```bash
+adb logcat -s extraspace
+```
+
+A protocol version mismatch is reported explicitly on both sides.
+
+## Collecting Debug Logs
+
+When filing an issue, include both the environment check output and `RUST_LOG=debug` logs:
+
+```bash
+./scripts/setup.sh --check
+RUST_LOG=debug extraspace
+```
+
+<Aside type="tip">
+Please include your **GNOME version**, **Linux distribution**, and **tablet model / Android version** in bug reports.
+</Aside>

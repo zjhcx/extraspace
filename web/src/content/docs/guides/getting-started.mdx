@@ -1,0 +1,94 @@
+---
+title: 快速上手
+description: 在 GNOME Wayland 主机与 Android 平板上完成 Extraspace 的首次安装与配置。
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+只需首次配置四个步骤，之后每次插上数据线、打开应用即可即插即用。
+
+## 系统要求
+
+- **GNOME 46 及以上版本（Wayland）**：本项目依赖 mutter 专有的 D-Bus 接口，无法在 X11、KDE、Sway 等其他混成器上运行。GNOME 50+ 支持通过 D-Bus 直接锁定虚拟显示器分辨率模式；GNOME 46–49 则通过 PipeWire caps 协商固定分辨率。
+- **Android 11+ 平板电脑（API 30）**：支持 `MediaCodec` 低延迟解码；对于不支持 `KEY_LOW_LATENCY` 的 OMX 解码器，主机端也会通过零重排 SPS VUI 改写兼容。
+- **支持数据传输的 USB 数据线**：并在平板上开启 USB 调试（首次安装配套 APK 后，若开启实验性 TCP 回退，也可在同一局域网下无线使用）。
+- **任意显卡**：当系统存在支持码率控制的 VA-API 驱动（AMD / Intel 上的 `gst-plugin-va`：`vah264enc`、`vah264lpenc`、`vah264dec`）时自动启用 GPU 硬件加速；否则自动回退到 CPU 编码（`x264enc` 或 `openh264enc`），约占用一个 CPU 核心。
+
+## 安装与配置步骤
+
+<Steps>
+
+1. ### 在平板上开启 USB 调试
+
+   这是最容易遗漏的一步，也是大多数首次连接失败的原因：
+
+   1. 打开平板 **设置 → 关于平板电脑** → 连续点击 **版本号** 七次。
+   2. 进入 **设置 → 系统 → 开发者选项** → 开启 **USB 调试**。
+   3. 插上 USB 数据线，在平板弹出的 **允许 USB 调试吗？** 对话框中勾选 **一律允许使用这台计算机进行调试**，并点击 **允许**。
+
+   即便忘了授权步骤，Extraspace 也会在界面中直接提示未授权的设备名称，而不会抛出晦涩的错误。
+
+   <Aside type="caution" title="注意数据线类型">
+   市面上相当一部分 USB 线是“仅充电线”，内部没有数据线芯。如果平板显示正在充电但电脑始终检测不到设备，请优先更换一根确认支持数据传输的线材。
+   </Aside>
+
+2. ### 配置电脑运行环境
+
+   克隆仓库并运行安装脚本：
+
+   ```bash
+   git clone https://github.com/zjhcx/extraspace
+   cd extraspace
+   ./scripts/setup.sh
+   ```
+
+   这是整个流程中**唯一需要 `sudo` 权限**的步骤。脚本会完成以下操作：
+   - 安装所需的 GStreamer、GTK4 / libadwaita 等系统依赖包；
+   - 配置 `v4l2loopback` 并创建重启后依然持久生效的 `/dev/video10` 虚拟摄像头设备；
+   - 检测当前是否已识别到 Android 平板。
+
+   <Aside type="tip">
+   如果你想先检查环境而不做任何系统改动，可以先运行无需 root 权限的检查模式：
+   ```bash
+   ./scripts/setup.sh --check
+   ```
+   </Aside>
+
+3. ### 将配套应用自动安装到平板
+
+   从 [GitHub Releases](https://github.com/zjhcx/extraspace/releases) 下载 `extraspace.apk`（或者在本地使用 `cd android && ./gradlew assembleRelease` 自行构建），首次启动时通过环境变量指定一次路径：
+
+   ```bash
+   EXTRASPACE_APK=~/Downloads/extraspace.apk cargo run --release
+   ```
+
+   主机端会通过 USB 自动将 APK 安装到平板上——全程无需手动操作平板。
+
+   此后每次通过 USB 连接时，主机都会自动核对平板端版本号（`versionCode`）并在后台静默升级，确保两端协议始终同步。之后直接运行即可，不再需要指定环境变量：
+
+   ```bash
+   cargo build --release
+   ./target/release/extraspace
+   ```
+
+4. ### 添加到桌面应用列表（可选）
+
+   推荐运行用户级安装脚本：
+
+   ```bash
+   ./scripts/install.sh
+   ```
+
+   该脚本会将二进制文件、应用图标与 `.desktop` 桌面入口安装到 `~/.local` 下，使 Extraspace 出现在 GNOME 应用网格中，并可在任意终端直接运行 `extraspace`。全程无需 `sudo`，也不会修改系统目录。
+
+   如需卸载，运行以下命令即可干净移除：
+
+   ```bash
+   ./scripts/install.sh --uninstall
+   ```
+
+5. ### 开始使用
+
+   打开 Extraspace，在 **扩展屏** 标签页中开启 **扩展显示**。约一秒钟内，平板就会切换为你的 GNOME 桌面画面，同时 **设置 → 显示器** 中会出现一块名为虚拟输出的新显示器，你可以像拖动普通物理显示器一样自由调整它的相对位置与旋转方向。
+
+</Steps>

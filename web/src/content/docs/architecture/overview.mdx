@@ -1,0 +1,72 @@
+---
+title: 工作原理
+description: 深入解析 Extraspace 如何利用 mutter D-Bus API、零重排 GStreamer 管线、四通道分离传输与 DisplayConfig 持久化。
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+## 为什么选择原生 mutter D-Bus API
+
+Linux 上大多数“平板当副屏”的工具要么只能镜像已有屏幕，要么依赖 X11，要么依赖 DisplayLink 驱动或 EVDI 内核模块才能在 Wayland 下凭空创造一块新显示器。
+
+实际上，GNOME 的混成器 **mutter** 本身就提供了两个原生接口：
+
+- `org.gnome.Mutter.ScreenCast` 的 `RecordVirtual` 方法：创建一块不依赖物理硬件的真实虚拟显示器；
+- `org.gnome.Mutter.RemoteDesktop`：向指定视频流注入**以该视频流为相对坐标系**的多点触控事件，无需任何跨屏几何换算。
+
+## mutter 会话建立顺序
+
+仅从 mutter 的 D-Bus XML 接口定义中很难看出严格的调用顺序，Extraspace 通过以下五步完成会话编排：
+
+<Steps>
+
+1. 调用 `RemoteDesktop.CreateSession()` 并读取返回的 `SessionId`。
+2. 调用 `ScreenCast.CreateSession({"remote-desktop-session-id": id})`。**将两个会话绑定在一起，注入的触控输入才会精准落在虚拟显示器上。**
+3. 调用 `ScreenCast.Session.RecordVirtual({ modes, is-platform, cursor-mode })`：
+   - `is-platform: true` 使其在 GNOME 中成为一块真正的桌面显示器（出现在 **设置 → 显示器**），而不是普通的屏幕共享窗口；
+   - `modes` 在 GNOME 50+ 上直接锁定精确分辨率，防止 PipeWire 动态协商改变尺寸（GNOME 46–49 则通过 PipeWire caps 协商固定）。
+4. **必须在启动会话之前**订阅 `PipeWireStreamAdded` 信号，否则会错过流创建通知。
+5. 调用 `RemoteDesktop.Session.Start()`——注意**不能**调用 `ScreenCast.Session.Start()`（对于已绑定的会话，直接启动 ScreenCast 会被 mutter 拒绝并报错 *"Must be started from remote desktop session"*）。销毁会话时顺序与之对称。
+
+</Steps>
+
+## 零重排视频编码管线
+
+拿到 PipeWire 节点后，主机端通过 GStreamer 构建极低延迟 H.264 编码流水线。
+
+当系统具备 VA-API 硬件加速（AMD / Intel `gst-plugin-va`）时：
+
+```text
+pipewiresrc → videorate → vapostproc (VAMemory NV12) → vah264enc → h264parse → appsink → USB / TCP
+```
+
+无 VA-API 时自动回退至 CPU 编码流水线：
+
+```text
+pipewiresrc → videorate → videoconvert → videoscale → x264enc / openh264enc → h264parse → appsink → USB / TCP
+```
+
+### 零重排 SPS VUI 改写与 RFI 恢复
+
+- **实时 SPS VUI 改写**：关键帧在发出前会被实时改写 H.264 SPS VUI 参数（`max_num_reorder_frames = 0`、`max_dec_frame_buffering = 1`），让 Android `MediaCodec` 无需重排缓冲即可立刻输出解码帧——即使在不支持 `KEY_LOW_LATENCY` 的老旧 OMX 解码器上也能保持极低延迟。
+- **滚动帧内刷新 + RFI（Reference Frame Invalidation）**：避免依赖周期性全屏 IDR 关键帧造成带宽尖峰；一旦平板端检测到丢帧或参考帧损坏，立即发送 RFI 控制帧，主机在一个往返时间内（USB 下约 1 ms）即时下发恢复帧。
+- **自适应码率控制**：平板端周期性上报 `Stats`（包含 `decode_queue_depth`、已解码/丢弃帧数与渲染时间戳），主机端据此动态上下探测码率，在保证清晰度的同时将解码队列稳定在 `0`。
+
+## 四通道独立 Socket 架构
+
+Extraspace 并未把所有数据塞进同一条 TCP 连接，而是建立四条独立通道（USB 下通过 `adb forward` 转发，局域网下直连 TCP）：
+
+| 通道 | 端口 | 方向 | 用途 |
+|---|---|---|---|
+| **Control / Touch** | `27183` | 双向 | 握手、视频参数、心跳、RFI、自适应码率统计、高频多点触控事件 |
+| **Video** | `27184` | 主机 → 平板 | 高码率 H.264 桌面视频流 |
+| **Camera** | `27185` | 平板 → 主机 | 平板摄像头 H.264 视频流，解码后写入 `/dev/video10` |
+| **Power** | `27186` | 双向 | 独立锁屏 / 休眠 / 唤醒电源状态同步（联动 `systemd-logind` 与 `org.gnome.ScreenSaver`） |
+
+这样设计确保高码率视频流永远不会对触控输入（`NotifyTouchDown/Motion/Up`）或锁屏/休眠信号造成队头阻塞（Head-of-Line Blocking）。
+
+## 显示器布局持久化
+
+由于 mutter 每次通过 `RecordVirtual` 创建虚拟显示器都会分配一个全新的随机序列号，GNOME 自身无法跨会话记住虚拟显示器的排列位置。
+
+`xs-mutter` 通过监听 `org.gnome.Mutter.DisplayConfig`，记录虚拟显示器相对于相邻物理屏幕的贴靠边、偏移量、旋转方向与缩放比例；当下次重连虚拟显示器重新出现时，自动恢复原有桌面布局。

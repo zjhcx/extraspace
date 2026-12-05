@@ -1,0 +1,90 @@
+---
+title: Extraspace
+description: 通过 USB 将 Android 平板变成 GNOME Wayland 的真正第二块显示器——原生支持多点触控与摄像头映射。
+template: splash
+hero:
+  title: Extraspace
+  tagline: 通过 USB 将 Android 平板变成 GNOME Wayland 的真正第二块显示器——原生支持多点触控与摄像头映射。
+  image:
+    file: ../../assets/demo.gif
+    alt: 在 Android 平板上运行的 Extraspace 实机演示
+  actions:
+    - text: 快速上手
+      link: /guides/getting-started/
+      icon: right-arrow
+    - text: 工作原理
+      link: /architecture/overview/
+      icon: open-book
+      variant: secondary
+    - text: GitHub 仓库
+      link: https://github.com/zjhcx/extraspace
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+<div class="xs-badges">
+  <span class="xs-badge">GNOME 46+ / Wayland 原生</span>
+  <span class="xs-badge">Rust 1.85+</span>
+  <span class="xs-badge">Android 11+ (API 30)</span>
+  <span class="xs-badge">USB ~1 ms RTT</span>
+  <span class="xs-badge">GPL-3.0-or-later</span>
+</div>
+
+Extraspace 会让你的 Android 平板直接作为一块**真正的显示器**出现在 GNOME **设置 → 显示器**中。它不是屏幕共享窗口，也不是 VNC 会话——而是一个你可以拖入窗口、自由排列位置、并拥有独立工作区的真实输出。
+
+```text
+┌──────────────────────────┐    USB（默认）      ┌────────────────────────┐
+│  GNOME / Wayland         │ 或局域网 TCP（可选）│  Android 平板          │
+│                          │◄───────────────────►│                        │
+│  ┌────────┐  ┌────────┐  │                     │   ┌────────────────┐   │
+│  │  DP-3  │  │ HDMI-1 │  │                     │   │   Meta-0       │   │
+│  └────────┘  └────────┘  │                     │   │  "Virtual      │   │
+│  ┌────────────────────┐  │                     │   │   remote       │   │
+│  │      Meta-0        │──┼───── 画面推流 ──────┼──►│   monitor"     │   │
+│  │    （平板屏幕）    │◄─┼───── 多点触控 ──────┼───│                │   │
+│  └────────────────────┘  │◄──── 电源协同 ─────►│   └────────────────┘   │
+│  /dev/video10 ◄──────────┼───── 摄像头流 ──────┼───  平板摄像头         │
+└──────────────────────────┘                     └────────────────────────┘
+```
+
+## 核心特性
+
+<CardGrid stagger>
+  <Card title="原生虚拟显示器" icon="laptop">
+    直接调用 mutter 的 <code>RecordVirtual</code> 与 <code>RemoteDesktop</code> D-Bus API 创建真实输出，无需 DisplayLink 驱动或 EVDI 内核模块，并自动记忆显示器排列位置与旋转方向。
+  </Card>
+  <Card title="极低延迟 USB 推流" icon="rocket">
+    默认通过 USB 数据线直连，无需网络或账号。实测启动首帧耗时 <strong>47 ms</strong>，USB 往返延迟 <strong>~1 ms</strong>，解码器输入队列常驻为 <strong>0</strong>；也支持可选的局域网 TCP 无线回退。
+  </Card>
+  <Card title="硬件加速与自适应码率" icon="setting">
+    自动优先使用 VA-API GPU 硬编解码（<code>vah264enc</code> / <code>vah264lpenc</code> / <code>vah264dec</code>），无硬件加速时平滑回退至 <code>x264enc</code> / <code>openh264enc</code>。结合零重排 SPS VUI 改写与 RFI 丢帧恢复，兼顾清晰度与流畅度。
+  </Card>
+  <Card title="多点触控与摄像头反向映射" icon="puzzle">
+    平板多点触控坐标精准映射到虚拟显示器；同时支持将平板摄像头映射为标准 Linux V4L2 设备（<code>/dev/video10</code>），Firefox、Zoom、OBS、Cheese 开箱即用。
+  </Card>
+  <Card title="锁屏/休眠协同与系统托盘" icon="moon">
+    主机锁屏或挂起时自动暂停采集并让平板同步熄屏休眠，解锁自动唤醒。支持原生 <code>StatusNotifierItem</code> 系统托盘后台常驻与 <code>--tray</code> 静默启动。
+  </Card>
+  <Card title="原生多语言支持" icon="translate">
+    GTK4 / libadwaita 桌面端与 Android 配套端均内置简体中文、繁體中文、English、日本語，支持无需重启的实时切换。
+  </Card>
+</CardGrid>
+
+## 当前支持状态
+
+以下模块均已在真实硬件上完成端到端验证（GNOME Shell 50.3 + Telekom T Tablet / Android 15 over USB）：
+
+| 模块 | 状态 | 说明 |
+|---|---|---|
+| 虚拟显示器创建与销毁 | **可用** | 原生 1:1 面板分辨率，与物理显示器并列排列 |
+| 显示器排列位置记忆 | **可用** | 自动保存并恢复贴靠边、偏移量、旋转方向与缩放 |
+| 桌面采集 → H.264 编码 | **可用** | VA-API GPU 硬编，自动回退 `x264enc` / `openh264enc` |
+| USB 传输与 APK 自动升级 | **可用** | 首次指定 APK 后，每次连接自动检查版本并静默升级 |
+| 局域网 TCP 回退 & UDP 发现 | **实验性** | 默认关闭，手动开启后在拔掉 USB 时自动回退至局域网 |
+| 平板端解码与渲染 | **可用** | 零重排 `MediaCodec` + SPS VUI 实时改写 + RFI 恢复 |
+| 多点触控 → 虚拟显示器 | **可用** | 坐标精确映射，可在设置中随时开关 |
+| 平板摄像头 → `/dev/video10` | **可用** | 1920×1080 V4L2 虚拟摄像头，支持 VA-API 硬解 |
+| 锁屏与休眠电源协同 | **可用** | 独立 `Power` 通道，双向同步锁屏与休眠状态 |
+| 键盘透传 / 压感手写笔 / 音频 | **规划中** | 详见[开发与路线图](/reference/development/#路线图) |

@@ -1,0 +1,67 @@
+---
+title: Usage & Settings
+description: Complete guide to Extraspace's Display controls, Settings tab, logical scaling, virtual webcam, and system tray mode.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Extraspace splits controls across two tabs — **Display** (live stream controls and telemetry) and **Settings** (always accessible, even before a tablet is plugged in, or via `Ctrl+,`).
+
+## Display Tab
+
+| Setting | What it does |
+|---|---|
+| **Extra Display** | Starts or stops streaming to the tablet. |
+| **Mode** | **Extend** adds a new virtual monitor. **Mirror** copies an existing physical output. |
+| **Scale** | Logical scale (`1×`, `1.25×`, `1.5×`, `1.75×`, `2×`). See below. |
+| **Tablet Camera** | Feeds the tablet camera into `/dev/video10`. |
+| **Statistics** | Live transport (`USB` or `TCP`), resolution, bitrate, FPS, RTT latency, and active encoder. |
+
+### Tablet Camera (`/dev/video10`)
+
+When **Tablet Camera** is enabled, the device appears as **“Extraspace Tablet Camera”** (1920×1080) in Firefox, Zoom, OBS, Cheese, and any other V4L2 application.
+
+<Aside type="note">
+Because `v4l2loopback` is configured with `exclusive_caps=1`, the camera only appears in application pickers while camera streaming is actively running, keeping your camera list clean the rest of the time.
+</Aside>
+
+## Settings Tab
+
+| Setting | What it does |
+|---|---|
+| **Remember Virtual Monitor Position** | Saves where you placed and rotated the virtual monitor in GNOME **Settings → Displays** (relative to its neighbouring physical screen) and restores it automatically on every reconnect. |
+| **Tablet Touch Input** | Toggles multi-touch forwarding from the tablet to the desktop. Turn off to use the tablet purely as a passive reference display. |
+| **Tablet Auto-Sleep** | Pauses capture and puts the tablet to sleep when the computer locks or suspends, then wakes it automatically when you unlock. |
+| **Enable TCP Video Transport (Experimental)** | Off by default. Keeps USB as the primary transport, learns the tablet's LAN IP over USB or UDP auto-discovery (with an optional manual IP override), and automatically falls back to LAN TCP (`27183–27186`) when USB is unplugged. |
+| **Language** | Instant UI & tray language switching without restarting: *Follow System*, *English*, *简体中文*, *繁體中文*, *日本語* (matching translations are included in the Android app). |
+| **Stay in System Tray** | Keeps streaming in the background when closing the window if a `StatusNotifierWatcher` tray host is present. |
+
+## About Scale
+
+By default (`1×`), Extraspace creates the virtual monitor at the exact pixel resolution reported by your tablet's panel. If text feels too small on a compact high-DPI screen, choosing a higher scale creates a smaller virtual monitor and lets the tablet upscale it:
+
+| Scale | Monitor created (on 2000×1200) | Result |
+|---|---|---|
+| **1×** (default) | 2000 × 1200 | Native 1:1 panel resolution, pin-sharp |
+| `1.25×` | 1600 × 960 | Slightly larger UI, crisp |
+| `1.5×` | 1332 × 800 | Larger UI, slightly softer |
+| `1.75×` | 1142 × 686 | Large UI |
+| `2×` | 1000 × 600 | Large text, noticeably soft |
+
+Higher scale also costs less bandwidth because there are fewer pixels to encode.
+
+## System Tray & CLI Flags
+
+With **Stay in System Tray** enabled:
+
+- **Left-click tray icon**: Show / hide the main window.
+- **Middle-click tray icon** (or tray menu): Connect / disconnect the display stream.
+- **Start hidden in tray**: Pass `--tray` or `--minimized` (useful for login autostart):
+
+```bash
+extraspace --tray
+# or
+extraspace --minimized
+```
+
+Re-launching `extraspace` while it is already resident in the tray wakes and presents the existing window instead of spawning a second engine.

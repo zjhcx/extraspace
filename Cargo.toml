@@ -15,8 +15,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/Tymonoman/extraspace"
-homepage = "https://github.com/Tymonoman/extraspace"
+repository = "https://github.com/zjhcx/extraspace"
+homepage = "https://github.com/zjhcx/extraspace"
 authors = ["Tymonoman"]
 
 [workspace.dependencies]

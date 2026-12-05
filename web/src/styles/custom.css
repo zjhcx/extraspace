@@ -1,0 +1,38 @@
+/* GNOME / Adwaita-inspired accent palette matching Extraspace's app icon (#1C71D8 / #62A0EA) */
+:root {
+	--sl-color-accent-low: #102542;
+	--sl-color-accent: #1c71d8;
+	--sl-color-accent-high: #99c1f1;
+}
+
+:root[data-theme='light'] {
+	--sl-color-accent-low: #dceafe;
+	--sl-color-accent: #1c71d8;
+	--sl-color-accent-high: #134b91;
+}
+
+.hero img {
+	border-radius: 1rem;
+	box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+	border: 1px solid var(--sl-color-gray-5);
+}
+
+.xs-badges {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+	margin: 0.5rem 0 1.5rem;
+}
+
+.xs-badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.35rem;
+	padding: 0.25rem 0.65rem;
+	border-radius: 999px;
+	font-size: 0.8rem;
+	font-weight: 600;
+	background: var(--sl-color-accent-low);
+	color: var(--sl-color-accent-high);
+	border: 1px solid var(--sl-color-accent);
+}

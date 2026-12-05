@@ -4,7 +4,7 @@
 
 **通过 USB 将 Android 平板变成 GNOME 的真正第二块显示器——原生支持多点触控与摄像头映射。**
 
-[![CI](https://github.com/Tymonoman/extraspace/actions/workflows/ci.yml/badge.svg)](https://github.com/Tymonoman/extraspace/actions/workflows/ci.yml)
+[![CI](https://github.com/zjhcx/extraspace/actions/workflows/ci.yml/badge.svg)](https://github.com/zjhcx/extraspace/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![GNOME](https://img.shields.io/badge/GNOME-46%2B-4A86CF.svg)](https://www.gnome.org)
@@ -135,7 +135,7 @@ $ cargo run -p xs-video --example capture_test
 ### 2. 配置电脑环境
 
 ```bash
-git clone https://github.com/Tymonoman/extraspace
+git clone https://github.com/zjhcx/extraspace
 cd extraspace
 ./scripts/setup.sh
 ```
@@ -144,7 +144,7 @@ cd extraspace
 
 ### 3. 将配套应用自动安装到平板
 
-从 [Releases 页面](https://github.com/Tymonoman/extraspace/releases)下载 `extraspace.apk`，首次启动时指定一次路径：
+从 [Releases 页面](https://github.com/zjhcx/extraspace/releases)下载 `extraspace.apk`，首次启动时指定一次路径：
 
 ```bash
 EXTRASPACE_APK=~/Downloads/extraspace.apk cargo run --release
