@@ -36,6 +36,8 @@ pub mod ports {
     pub const CONTROL: u16 = 27183;
     pub const VIDEO: u16 = 27184;
     pub const CAMERA: u16 = 27185;
+    /// Dedicated bidirectional stream for host/tablet lock, unlock, and sleep sync.
+    pub const POWER: u16 = 27186;
 }
 
 /// Which logical stream a frame belongs to.
@@ -46,6 +48,8 @@ pub enum Channel {
     Touch = 1,
     VideoDown = 2,
     CameraUp = 3,
+    /// Independent bidirectional power / lock / sleep lifecycle channel.
+    Power = 4,
 }
 
 impl Channel {
@@ -55,6 +59,7 @@ impl Channel {
             1 => Self::Touch,
             2 => Self::VideoDown,
             3 => Self::CameraUp,
+            4 => Self::Power,
             _ => return None,
         })
     }
@@ -127,7 +132,70 @@ pub struct Hello {
     pub cameras: Vec<CameraInfo>,
 }
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Message kinds on [`Channel::Power`], carried over the dedicated bidirectional
+/// `extraspace-power` stream so lock/unlock/suspend transitions never wait behind
+/// video frames or high-rate touch bursts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PowerKind {
+    /// Initial or periodic full-state + wall-clock snapshot from either peer.
+    StateSync = 0,
+    /// Host screen locked (`gst::State::Paused`, virtual monitor retained).
+    HostLocked = 1,
+    /// Host screen unlocked (`gst::State::Playing` resumed if awake).
+    HostUnlocked = 2,
+    /// Host entering system suspend/sleep; tablet sleeps synchronously.
+    HostSuspend = 3,
+    /// Host resumed from system suspend/sleep.
+    HostResume = 4,
+    /// Tablet screen turned off / entered standby.
+    TabletSleep = 5,
+    /// Tablet screen turned on / woke up.
+    TabletWake = 6,
+    /// Tablet keyguard engaged.
+    TabletLocked = 7,
+    /// Tablet keyguard dismissed (`ACTION_USER_PRESENT`).
+    TabletUnlocked = 8,
+}
+
+impl PowerKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::StateSync,
+            1 => Self::HostLocked,
+            2 => Self::HostUnlocked,
+            3 => Self::HostSuspend,
+            4 => Self::HostResume,
+            5 => Self::TabletSleep,
+            6 => Self::TabletWake,
+            7 => Self::TabletLocked,
+            8 => Self::TabletUnlocked,
+            _ => return None,
+        })
+    }
+}
+
+/// JSON payload accompanying every [`Channel::Power`] frame.
+///
+/// Carries both the authoritative `locked`/`sleeping` state after the transition
+/// and the sender's wall-clock + monotonic timestamps so host and tablet share
+/// synchronised lock/unlock/sleep event times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerEvent {
+    /// Sender wall-clock timestamp (milliseconds since Unix epoch).
+    pub unix_time_ms: u64,
+    /// Sender monotonic uptime timestamp (microseconds).
+    pub monotonic_us: u64,
+    /// Whether the sender's session/keyguard is currently locked.
+    pub locked: bool,
+    /// Whether the sender is currently suspended / screen-off.
+    pub sleeping: bool,
+    /// Optional human-readable transition note for diagnostics.
+    #[serde(default)]
+    pub reason: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraInfo {
@@ -347,5 +415,32 @@ mod tests {
     #[test]
     fn magic_reads_as_xspa_on_the_wire() {
         assert_eq!(&MAGIC.to_le_bytes(), b"XSPA");
+    }
+
+    #[test]
+    fn power_channel_and_kinds_roundtrip() {
+        let h = Header {
+            channel: Channel::Power,
+            kind: PowerKind::HostSuspend as u8,
+            flags: 0,
+            len: 64,
+            pts_us: 99_000,
+        };
+        let decoded = Header::decode(&h.encode()).unwrap();
+        assert_eq!(decoded.channel, Channel::Power);
+        for (raw, expected) in [
+            (0, PowerKind::StateSync),
+            (1, PowerKind::HostLocked),
+            (2, PowerKind::HostUnlocked),
+            (3, PowerKind::HostSuspend),
+            (4, PowerKind::HostResume),
+            (5, PowerKind::TabletSleep),
+            (6, PowerKind::TabletWake),
+            (7, PowerKind::TabletLocked),
+            (8, PowerKind::TabletUnlocked),
+        ] {
+            assert_eq!(PowerKind::from_u8(raw), Some(expected));
+        }
+        assert_eq!(PowerKind::from_u8(99), None);
     }
 }

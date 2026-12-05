@@ -3,4 +3,8 @@
     <string name="app_name">Extraspace</string>
     <string name="waiting_for_host">Waiting for your computer…\n\nKeep this screen open and start Extraspace on your desktop.</string>
     <string name="disconnected">Disconnected: %1$s</string>
+    <string name="host_closed_connection">host closed connection</string>
+    <string name="decoder_error">decoder error</string>
+    <string name="host_locked_status">Computer locked (%1$s)\n\nUnlock your desktop to resume display.</string>
+    <string name="host_sleeping_status">Computer suspended (%1$s)\n\nEntering sleep mode…</string>
 </resources>

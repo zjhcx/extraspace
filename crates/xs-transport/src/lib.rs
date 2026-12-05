@@ -32,6 +32,7 @@ pub mod sockets {
     pub const CONTROL: &str = "extraspace-control";
     pub const VIDEO: &str = "extraspace-video";
     pub const CAMERA: &str = "extraspace-camera";
+    pub const POWER: &str = "extraspace-power";
 }
 
 /// How long to keep retrying the initial connect while the app starts up.
@@ -59,12 +60,13 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A connected tablet with all three channels established.
+/// A connected tablet with all four channels established.
 pub struct Transport {
     pub device: Device,
     pub control: TcpStream,
     pub video: TcpStream,
     pub camera: TcpStream,
+    pub power: TcpStream,
     adb: Adb,
     simulated: bool,
 }
@@ -73,6 +75,7 @@ pub struct Transport {
 ///
 /// Splitting these apart lets the caller move each socket into its own task
 /// while still holding something that can undo the adb forwards afterwards.
+#[derive(Clone)]
 pub struct TransportHandle {
     pub device: Device,
     adb: Adb,
@@ -87,11 +90,25 @@ impl TransportHandle {
             debug!("simulated transport: nothing to tear down");
             return;
         }
-        for port in [ports::CONTROL, ports::VIDEO, ports::CAMERA] {
+        for port in [ports::CONTROL, ports::VIDEO, ports::CAMERA, ports::POWER] {
             self.adb.remove_forward(&self.device.serial, port).await;
         }
         self.adb.force_stop(&self.device.serial, PACKAGE).await;
         debug!("transport torn down");
+    }
+
+    /// Sends `KEYCODE_SLEEP` to the tablet over adb when the host suspends.
+    pub async fn sleep_tablet(&self) {
+        if !self.simulated {
+            self.adb.sleep_device(&self.device.serial).await;
+        }
+    }
+
+    /// Sends `KEYCODE_WAKEUP` to the tablet over adb when the host resumes/unlocks.
+    pub async fn wake_tablet(&self) {
+        if !self.simulated {
+            self.adb.wake_device(&self.device.serial).await;
+        }
     }
 }
 
@@ -133,6 +150,8 @@ impl Transport {
             .await?;
         adb.forward(&device.serial, ports::CAMERA, sockets::CAMERA)
             .await?;
+        adb.forward(&device.serial, ports::POWER, sockets::POWER)
+            .await?;
 
         // Restart the activity so we always talk to a fresh instance rather than
         // one left over from a previous run with stale sockets.
@@ -144,27 +163,82 @@ impl Transport {
         let control = connect_once_listening(ports::CONTROL).await?;
         let video = connect_with_retry(ports::VIDEO).await?;
         let camera = connect_with_retry(ports::CAMERA).await?;
-        info!("all three channels connected");
+        let power = connect_with_retry(ports::POWER).await?;
+        info!("all four channels connected");
 
         Ok(Self {
             device,
             control,
             video,
             camera,
+            power,
             adb,
             simulated: false,
         })
     }
 
-    /// Connects to a stand-in tablet already listening on the three ports.
+    /// Re-establishes forwards and sockets after USB re-enumeration on host resume
+    /// without destroying the running virtual monitor on the host.
+    pub async fn reconnect(apk: Option<&Path>, apk_version: u32) -> Result<Self> {
+        if fake_tablet_requested() {
+            return Self::connect_fake().await;
+        }
+        let adb = Adb::find()?;
+        let device = adb.require_device().await?;
+        if let Some(apk) = apk {
+            ensure_app_installed(&adb, &device.serial, apk, apk_version).await?;
+        }
+        adb.forward(&device.serial, ports::CONTROL, sockets::CONTROL)
+            .await?;
+        adb.forward(&device.serial, ports::VIDEO, sockets::VIDEO)
+            .await?;
+        adb.forward(&device.serial, ports::CAMERA, sockets::CAMERA)
+            .await?;
+        adb.forward(&device.serial, ports::POWER, sockets::POWER)
+            .await?;
+
+        adb.wake_device(&device.serial).await;
+        adb.start_activity(&device.serial, ACTIVITY).await?;
+
+        let control = match tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_once_listening(ports::CONTROL),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            _ => {
+                adb.force_stop(&device.serial, PACKAGE).await;
+                adb.start_activity(&device.serial, ACTIVITY).await?;
+                connect_once_listening(ports::CONTROL).await?
+            }
+        };
+        let video = connect_with_retry(ports::VIDEO).await?;
+        let camera = connect_with_retry(ports::CAMERA).await?;
+        let power = connect_with_retry(ports::POWER).await?;
+        info!("all four channels reconnected after resume");
+
+        Ok(Self {
+            device,
+            control,
+            video,
+            camera,
+            power,
+            adb,
+            simulated: false,
+        })
+    }
+
+    /// Connects to a stand-in tablet already listening on the four ports.
     ///
-    /// No adb, no device, no APK -- just three TCP connections. Used by the
+    /// No adb, no device, no APK -- just four TCP connections. Used by the
     /// `fake_tablet` example to exercise the whole host pipeline on one machine.
     async fn connect_fake() -> Result<Self> {
         info!("{FAKE_TABLET_ENV} is set: connecting to a local stand-in, not a real tablet");
         let control = connect_once_listening(ports::CONTROL).await?;
         let video = connect_with_retry(ports::VIDEO).await?;
         let camera = connect_with_retry(ports::CAMERA).await?;
+        let power = connect_with_retry(ports::POWER).await?;
         Ok(Self {
             device: Device {
                 serial: "fake".into(),
@@ -174,14 +248,15 @@ impl Transport {
             control,
             video,
             camera,
+            power,
             adb: Adb::find().unwrap_or_else(|_| Adb::none()),
             simulated: true,
         })
     }
 
-    /// Splits into a teardown handle and the three sockets, so each can be moved
+    /// Splits into a teardown handle and the four sockets, so each can be moved
     /// into its own task.
-    pub fn split(self) -> (TransportHandle, TcpStream, TcpStream, TcpStream) {
+    pub fn split(self) -> (TransportHandle, TcpStream, TcpStream, TcpStream, TcpStream) {
         (
             TransportHandle {
                 device: self.device,
@@ -191,12 +266,13 @@ impl Transport {
             self.control,
             self.video,
             self.camera,
+            self.power,
         )
     }
 
     /// Removes the port forwards. Called on teardown; failures are logged only.
     pub async fn disconnect(&self) {
-        for port in [ports::CONTROL, ports::VIDEO, ports::CAMERA] {
+        for port in [ports::CONTROL, ports::VIDEO, ports::CAMERA, ports::POWER] {
             self.adb.remove_forward(&self.device.serial, port).await;
         }
         self.adb.force_stop(&self.device.serial, PACKAGE).await;

@@ -9,7 +9,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
-use xs_core::{BitrateBounds, DisplayMode};
+use xs_core::{BitrateBounds, DisplayMode, MonitorPlacement};
+
+use crate::i18n::LanguagePref;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,6 +22,9 @@ pub struct Config {
     pub mode: String,
     /// Connector to mirror, when mode is `"mirror"`.
     pub mirror_source: Option<String>,
+    /// Saved virtual monitor position relative to a physical display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<MonitorPlacement>,
     pub framerate: u32,
     pub min_bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
@@ -27,6 +32,10 @@ pub struct Config {
     pub camera_id: String,
     /// Start streaming as soon as a tablet is detected.
     pub auto_connect: bool,
+    /// Hide to the system tray instead of quitting when closing the window.
+    pub close_to_tray: bool,
+    /// UI language preference: `"auto"`, `"en"`, `"zh-CN"`, `"zh-TW"`, or `"ja"`.
+    pub language: String,
 }
 
 impl Default for Config {
@@ -36,12 +45,15 @@ impl Default for Config {
             scale: 1.0,
             mode: "extend".into(),
             mirror_source: None,
+            placement: None,
             framerate: 60,
             min_bitrate_kbps: BitrateBounds::default().min_kbps,
             max_bitrate_kbps: BitrateBounds::default().max_kbps,
             camera_enabled: false,
             camera_id: "0".into(),
             auto_connect: true,
+            close_to_tray: true,
+            language: "auto".into(),
         }
     }
 }
@@ -109,6 +121,10 @@ impl Config {
             "mirror" => DisplayMode::Mirror,
             _ => DisplayMode::Extend,
         }
+    }
+
+    pub fn language_pref(&self) -> LanguagePref {
+        LanguagePref::from_code(&self.language)
     }
 }
 
@@ -195,5 +211,26 @@ mod tests {
         let back: Config = serde_json::from_str(r#"{"scale": 2.0}"#).unwrap();
         assert_eq!(back.scale, 2.0);
         assert_eq!(back.framerate, 60);
+        assert_eq!(back.placement, None);
+        assert!(back.close_to_tray);
+        assert_eq!(back.language, "auto");
+        assert_eq!(back.language_pref(), LanguagePref::Auto);
+    }
+
+    #[test]
+    fn placement_roundtrips_through_json() {
+        let c = Config {
+            placement: Some(MonitorPlacement {
+                anchor: "DP-1".into(),
+                side: xs_core::AttachSide::Left,
+                offset: 120,
+                transform: 0,
+                mutter_scale: Some(1.0),
+            }),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.placement, c.placement);
     }
 }

@@ -8,6 +8,8 @@ use adw::prelude::*;
 use gtk::glib;
 
 mod config;
+mod i18n;
+mod tray;
 mod window;
 
 use config::Config;
@@ -33,14 +35,26 @@ fn main() -> glib::ExitCode {
         return glib::ExitCode::FAILURE;
     }
 
+    let start_in_tray = std::env::args().any(|a| a == "--tray" || a == "--minimized");
+    let args: Vec<String> = std::env::args()
+        .filter(|a| a != "--tray" && a != "--minimized")
+        .collect();
+
     let app = adw::Application::builder().application_id(APP_ID).build();
-    app.connect_activate(|app| {
+    app.connect_activate(move |app| {
+        // Re-launching while already resident in the tray wakes the existing window
+        // instead of spawning a second engine.
+        if let Some(existing) = app.windows().first() {
+            existing.set_visible(true);
+            existing.present();
+            return;
+        }
         let config = Rc::new(RefCell::new(Config::load()));
         let engine = xs_core::spawn(session_config(&config.borrow()));
-        window::build(app, engine, config);
+        window::build(app, engine, config, start_in_tray);
     });
 
-    app.run()
+    app.run_with_args(&args)
 }
 
 fn session_config(config: &Config) -> xs_core::SessionConfig {
@@ -50,6 +64,7 @@ fn session_config(config: &Config) -> xs_core::SessionConfig {
         framerate: config.framerate,
         bounds: config.bounds(),
         mirror_source: config.mirror_source.clone(),
+        placement: config.placement.clone(),
         apk_path: bundled_apk(),
         apk_version: APK_VERSION,
         camera_enabled: config.camera_enabled,
@@ -59,7 +74,7 @@ fn session_config(config: &Config) -> xs_core::SessionConfig {
 
 /// Must match `versionCode` in `android/app/build.gradle.kts`; the host pushes a
 /// new APK whenever the tablet has an older one.
-const APK_VERSION: u32 = 4;
+const APK_VERSION: u32 = 6;
 
 /// Finds the companion APK.
 ///

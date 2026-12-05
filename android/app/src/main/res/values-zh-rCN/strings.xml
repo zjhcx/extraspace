@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Extraspace</string>
+    <string name="waiting_for_host">正在等待电脑连接…\n\n请保持此界面开启，并在电脑桌面启动 Extraspace。</string>
+    <string name="disconnected">已断开连接：%1$s</string>
+    <string name="host_closed_connection">电脑端已关闭连接</string>
+    <string name="decoder_error">解码器错误</string>
+    <string name="host_locked_status">主机已锁屏（%1$s）\n\n在电脑端解锁后将自动恢复画面。</string>
+    <string name="host_sleeping_status">主机已休眠（%1$s）\n\n正在同步进入休眠…</string>
+</resources>

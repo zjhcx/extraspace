@@ -129,6 +129,7 @@ pub struct VideoPipeline {
     encoder_element: gst::Element,
     encoder: Encoder,
     stats: Arc<VideoStats>,
+    paused: Arc<AtomicBool>,
     config: VideoConfig,
 }
 
@@ -310,6 +311,8 @@ impl VideoPipeline {
 
         let (tx, rx) = mpsc::channel(FRAME_QUEUE_DEPTH);
         let sink_stats = Arc::clone(&stats);
+        let paused = Arc::new(AtomicBool::new(false));
+        let sink_paused = Arc::clone(&paused);
         let pending_discontinuity = Arc::new(AtomicBool::new(false));
         let sink_encoder_weak = encoder_element.downgrade();
 
@@ -317,6 +320,10 @@ impl VideoPipeline {
             gstreamer_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if sink_paused.load(Ordering::Relaxed) {
+                        pending_discontinuity.store(true, Ordering::Relaxed);
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
                     let buffer = sample.buffer_owned().ok_or(gst::FlowError::Error)?;
 
                     let keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
@@ -397,6 +404,7 @@ impl VideoPipeline {
                 encoder_element,
                 encoder,
                 stats,
+                paused,
                 config,
             },
             rx,
@@ -404,6 +412,7 @@ impl VideoPipeline {
     }
 
     pub fn start(&self) -> Result<()> {
+        self.paused.store(false, Ordering::SeqCst);
         self.watch_bus();
         self.pipeline
             .set_state(gst::State::Playing)
@@ -411,7 +420,37 @@ impl VideoPipeline {
         Ok(())
     }
 
+    /// Transitions the GStreamer pipeline to [`gst::State::Paused`] while keeping
+    /// the PipeWire stream connected so Mutter does not destroy the virtual monitor.
+    pub fn pause(&self) -> Result<()> {
+        if !self.paused.swap(true, Ordering::SeqCst) {
+            self.pipeline
+                .set_state(gst::State::Paused)
+                .map_err(|e| Error::Pipeline(e.to_string()))?;
+            info!("display pipeline paused (gst::State::Paused)");
+        }
+        Ok(())
+    }
+
+    /// Transitions the GStreamer pipeline back to [`gst::State::Playing`] and
+    /// immediately requests an IDR keyframe so the tablet resumes cleanly.
+    pub fn resume(&self) -> Result<()> {
+        if self.paused.swap(false, Ordering::SeqCst) {
+            self.pipeline
+                .set_state(gst::State::Playing)
+                .map_err(|e| Error::Pipeline(e.to_string()))?;
+            self.request_keyframe();
+            info!("display pipeline resumed (gst::State::Playing)");
+        }
+        Ok(())
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
     pub fn stop(&self) {
+        self.paused.store(false, Ordering::SeqCst);
         if let Err(e) = self.pipeline.set_state(gst::State::Null) {
             warn!(error = %e, "pipeline did not stop cleanly");
         }

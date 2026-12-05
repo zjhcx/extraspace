@@ -16,7 +16,7 @@
 //! The D-Bus connection must outlive the session: mutter reaps sessions when the
 //! owning peer disconnects, so [`Session`] holds its `Connection`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -25,9 +25,11 @@ use zbus::Connection;
 use zvariant::{OwnedObjectPath, Value};
 
 pub mod keys;
+pub mod layout;
 mod proxies;
 
 pub use keys::Chord;
+pub use layout::{AttachSide, MonitorPlacement};
 pub use proxies::CursorMode;
 use proxies::{
     RemoteDesktopProxy, RemoteDesktopSessionProxy, ScreenCastProxy, ScreenCastSessionProxy,
@@ -102,7 +104,7 @@ impl Default for DisplayConfig {
 pub struct Session {
     // Held solely to keep the peer connected; mutter tears the session down if the
     // owning D-Bus connection goes away.
-    _conn: Connection,
+    conn: Connection,
     remote_desktop: RemoteDesktopSessionProxy<'static>,
     screen_cast: ScreenCastSessionProxy<'static>,
     /// Object path of the stream, as a string -- the form the `Notify*` methods want.
@@ -110,6 +112,8 @@ pub struct Session {
     /// PipeWire node to consume with `pipewiresrc path=<node_id>`.
     node_id: u32,
     config: DisplayConfig,
+    /// Serials of any virtual monitors that already existed before we created ours.
+    pre_existing_virtual: HashSet<String>,
     // Atomic rather than a bool so the session can be shared behind an `Arc` --
     // the touch task and the teardown path both need it, and neither can take
     // ownership.
@@ -159,6 +163,14 @@ impl Session {
         sc_props.insert("remote-desktop-session-id", Value::from(rd_id.as_str()));
         let sc_path = screen_cast.create_session(sc_props).await?;
         let sc_session = ScreenCastSessionProxy::new(&conn, sc_path.clone()).await?;
+
+        // Snapshot existing virtual monitor serials before creating ours so layout
+        // restoration and tracking target only this session's virtual output.
+        let pre_existing_virtual = if matches!(config.source, CaptureSource::Virtual) {
+            layout::snapshot_virtual_serials(&conn).await
+        } else {
+            HashSet::new()
+        };
 
         // 3. Create the stream -- virtual monitor, or a mirror of a real one.
         let stream_path = match &config.source {
@@ -211,12 +223,13 @@ impl Session {
         );
 
         Ok(Self {
-            _conn: conn,
+            conn,
             remote_desktop: rd_session,
             screen_cast: sc_session,
             stream_path: stream_path.as_str().to_owned(),
             node_id,
             config,
+            pre_existing_virtual,
             stopped: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -228,6 +241,33 @@ impl Session {
 
     pub fn config(&self) -> &DisplayConfig {
         &self.config
+    }
+
+    /// Restores a previously saved [`MonitorPlacement`] once the virtual monitor
+    /// registers in `DisplayConfig`, then watches `MonitorsChanged` for the rest
+    /// of the session and sends any user-adjusted placement to `on_change`.
+    pub async fn restore_and_watch_placement(
+        &self,
+        initial: Option<MonitorPlacement>,
+        on_change: tokio::sync::mpsc::UnboundedSender<MonitorPlacement>,
+    ) {
+        if !matches!(self.config.source, CaptureSource::Virtual) {
+            return;
+        }
+        let virt_conn = layout::resolve_and_restore_placement(
+            &self.conn,
+            &self.pre_existing_virtual,
+            initial.as_ref(),
+        )
+        .await;
+        layout::watch_placement_changes(
+            self.conn.clone(),
+            virt_conn,
+            self.pre_existing_virtual.clone(),
+            initial,
+            on_change,
+        )
+        .await;
     }
 
     /// Stops the session and removes the monitor.

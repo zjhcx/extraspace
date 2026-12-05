@@ -1,9 +1,16 @@
 package io.github.tymonoman.extraspace
 
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
+import android.app.admin.DevicePolicyManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -15,10 +22,14 @@ import androidx.activity.ComponentActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * The screen the tablet actually shows: a full-bleed [SurfaceView] fed by
- * [VideoDecoder], with touches forwarded back to the host.
+ * [VideoDecoder], with touches forwarded back to the host and bidirectional
+ * lock/unlock/suspend state synchronised over `extraspace-power`.
  */
 class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
 
@@ -27,22 +38,63 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
     @Volatile private var decoder: VideoDecoder? = null
     private var connection: ConnectionManager? = null
     private var camera: CameraSource? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var receiverRegistered = false
     private val main = Handler(Looper.getMainLooper())
 
     /** Dimensions of the incoming stream; touches are mapped into this space. */
     @Volatile private var streamWidth = 0
     @Volatile private var streamHeight = 0
 
+    /** Synchronised host power/lock flags and `host_unix_ms - tablet_unix_ms` clock offset. */
+    @Volatile private var hostLocked = false
+    @Volatile private var hostSuspended = false
+    @Volatile private var hostClockOffsetMs = 0L
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val conn = connection ?: return
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    conn.sendPowerEvent(
+                        Protocol.PowerKind.TABLET_SLEEP,
+                        locked = isKeyguardLocked(),
+                        sleeping = true,
+                        reason = "tablet-screen-off",
+                    )
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    conn.sendPowerEvent(
+                        Protocol.PowerKind.TABLET_WAKE,
+                        locked = isKeyguardLocked(),
+                        sleeping = false,
+                        reason = "tablet-screen-on",
+                    )
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    conn.sendPowerEvent(
+                        Protocol.PowerKind.TABLET_UNLOCKED,
+                        locked = false,
+                        sleeping = false,
+                        reason = "tablet-user-present",
+                    )
+                }
+            }
+        }
+    }
+
     private val statsTicker = object : Runnable {
         override fun run() {
-            decoder?.let { d ->
-                connection?.sendStats(
-                    d.queueDepth,
-                    d.framesDecoded.get(),
-                    d.framesDropped.get(),
-                    d.lastFramePtsUs.get(),
-                    d.renderedAtUs.get(),
-                )
+            if (!hostLocked && !hostSuspended) {
+                decoder?.let { d ->
+                    connection?.sendStats(
+                        d.queueDepth,
+                        d.framesDecoded.get(),
+                        d.framesDropped.get(),
+                        d.lastFramePtsUs.get(),
+                        d.renderedAtUs.get(),
+                    )
+                }
             }
             main.postDelayed(this, STATS_INTERVAL_MS)
         }
@@ -50,6 +102,8 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setShowWhenLocked(true)
+        setTurnScreenOn(true)
         DeviceInfo.load(this)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -59,14 +113,18 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
         surfaceView = findViewById(R.id.surface)
         statusView = findViewById(R.id.status)
 
-        // Start listening on all three sockets immediately so the host never hits
+        registerScreenStateReceiver()
+
+        // Start listening on all four sockets immediately so the host never hits
         // closed abstract sockets while SurfaceFlinger is still creating the Surface.
         startConnection()
 
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 val d = VideoDecoder(holder.surface) { lastGoodPtsUs ->
-                    connection?.sendRfi(lastGoodPtsUs)
+                    if (!hostLocked && !hostSuspended) {
+                        connection?.sendRfi(lastGoodPtsUs)
+                    }
                 }
                 decoder = d
                 val w = streamWidth
@@ -74,12 +132,12 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
                 if (w > 0 && h > 0) {
                     try {
                         d.start(w, h, null)
-                        // Surface recreation discards prior decoder state; request
-                        // an immediate IDR + inline SPS/PPS via RFI.
-                        connection?.sendRfi(0)
+                        if (!hostLocked && !hostSuspended) {
+                            connection?.sendRfi(0)
+                        }
                     } catch (e: Exception) {
                         Log.e(TAG, "failed to start decoder on surface creation", e)
-                        showStatus(getString(R.string.disconnected, e.message ?: "decoder error"))
+                        showStatus(getString(R.string.disconnected, e.message ?: getString(R.string.decoder_error)))
                     }
                 }
             }
@@ -94,10 +152,33 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
         })
     }
 
+    private fun registerScreenStateReceiver() {
+        if (receiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        registerReceiver(screenStateReceiver, filter)
+        receiverRegistered = true
+    }
+
+    private fun isKeyguardLocked(): Boolean {
+        val km = getSystemService(KeyguardManager::class.java)
+        return km?.isKeyguardLocked == true
+    }
+
+    private fun isDeviceInteractive(): Boolean {
+        val pm = getSystemService(PowerManager::class.java)
+        return pm?.isInteractive != false
+    }
+
     private fun startConnection() {
         if (connection != null) return
         showStatus(getString(R.string.waiting_for_host))
-        connection = ConnectionManager(this).also { it.start() }
+        connection = ConnectionManager(this) {
+            Pair(isKeyguardLocked(), !isDeviceInteractive())
+        }.also { it.start() }
         main.postDelayed(statsTicker, STATS_INTERVAL_MS)
     }
 
@@ -107,6 +188,59 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
+    }
+
+    private fun setKeepScreenOnFlag(enabled: Boolean) {
+        if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun setWindowBrightness(brightness: Float) {
+        val lp = window.attributes
+        if (lp.screenBrightness != brightness) {
+            lp.screenBrightness = brightness
+            window.attributes = lp
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun pulseWakeLock() {
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        if (pm.isInteractive) return
+        releaseWakeLock()
+        val wl = pm.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                PowerManager.ON_AFTER_RELEASE,
+            "extraspace:host-wakeup",
+        )
+        wl.setReferenceCounted(false)
+        wl.acquire(3_000L)
+        wakeLock = wl
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        }
+        wakeLock = null
+    }
+
+    private fun tryLockDeviceIfPermitted() {
+        runCatching {
+            val dpm = getSystemService(DevicePolicyManager::class.java)
+            if (dpm != null && dpm.activeAdmins?.isNotEmpty() == true) {
+                dpm.lockNow()
+            }
+        }
+    }
+
+    private fun formatHostTime(eventUnixMs: Long): String {
+        val ts = if (eventUnixMs > 0L) eventUnixMs else (System.currentTimeMillis() + hostClockOffsetMs)
+        return SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ts))
     }
 
     /** Safe to call from any thread; hops to the main thread itself. */
@@ -129,7 +263,7 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
                     Log.i(TAG, "stream configured ${width}x$height @$framerate")
                 } catch (e: Exception) {
                     Log.e(TAG, "failed to configure decoder for ${width}x$height @$framerate", e)
-                    showStatus(getString(R.string.disconnected, e.message ?: "decoder error"))
+                    showStatus(getString(R.string.disconnected, e.message ?: getString(R.string.decoder_error)))
                 }
             } else {
                 Log.i(TAG, "latched video config ${width}x$height @$framerate awaiting surface")
@@ -141,7 +275,58 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
         val d = decoder ?: return
         if (streamWidth == 0) return
         d.submitFrame(data, length, ptsUs, flags)
-        if (statusView.visibility == View.VISIBLE) showStatus(null)
+        if (!hostLocked && !hostSuspended && statusView.visibility == View.VISIBLE) {
+            showStatus(null)
+        }
+    }
+
+    override fun onPowerEvent(kind: Byte, event: PowerEventData) {
+        if (event.unixTimeMs > 0L) {
+            hostClockOffsetMs = event.unixTimeMs - System.currentTimeMillis()
+        }
+        main.post {
+            val timeStr = formatHostTime(event.unixTimeMs)
+            Log.i(
+                TAG,
+                "power event kind=$kind locked=${event.locked} sleeping=${event.sleeping} " +
+                    "hostTime=$timeStr offsetMs=$hostClockOffsetMs reason=${event.reason}",
+            )
+
+            when {
+                kind == Protocol.PowerKind.HOST_SUSPEND || event.sleeping -> {
+                    hostSuspended = true
+                    hostLocked = event.locked
+                    surfaceView.alpha = 0f
+                    releaseWakeLock()
+                    setKeepScreenOnFlag(false)
+                    setWindowBrightness(0.0f)
+                    showStatus(getString(R.string.host_sleeping_status, timeStr))
+                    tryLockDeviceIfPermitted()
+                }
+
+                kind == Protocol.PowerKind.HOST_LOCKED || event.locked -> {
+                    hostSuspended = false
+                    hostLocked = true
+                    surfaceView.alpha = 0f
+                    releaseWakeLock()
+                    setKeepScreenOnFlag(false)
+                    setWindowBrightness(0.01f)
+                    showStatus(getString(R.string.host_locked_status, timeStr))
+                }
+
+                else -> {
+                    hostSuspended = false
+                    hostLocked = false
+                    pulseWakeLock()
+                    setKeepScreenOnFlag(true)
+                    setWindowBrightness(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+                    surfaceView.alpha = 1f
+                    showStatus(null)
+                    goFullscreen()
+                    connection?.sendRfi(0)
+                }
+            }
+        }
     }
 
     override fun onCameraControl(
@@ -160,17 +345,31 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
     }
 
     override fun onConnected() {
-        showStatus(null)
+        main.post {
+            if (!hostLocked && !hostSuspended) {
+                surfaceView.alpha = 1f
+                showStatus(null)
+            }
+        }
     }
 
     override fun onDisconnected(reason: String) {
+        if (hostSuspended) {
+            Log.i(TAG, "socket closed while host suspended ($reason); awaiting host resume")
+            return
+        }
         Log.w(TAG, "disconnected: $reason")
-        showStatus(getString(R.string.disconnected, reason))
+        val localised = when (reason) {
+            "control channel closed", "video channel closed" -> getString(R.string.host_closed_connection)
+            else -> reason
+        }
+        showStatus(getString(R.string.disconnected, localised))
     }
 
     // --------------------------------------------------------------- touch
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (hostLocked || hostSuspended) return true
         val conn = connection ?: return false
         val sw = streamWidth
         val sh = streamHeight
@@ -217,6 +416,11 @@ class MirrorActivity : ComponentActivity(), ConnectionManager.Callbacks {
 
     override fun onDestroy() {
         main.removeCallbacks(statsTicker)
+        if (receiverRegistered) {
+            runCatching { unregisterReceiver(screenStateReceiver) }
+            receiverRegistered = false
+        }
+        releaseWakeLock()
         camera?.stop()
         connection?.close()
         decoder?.stop()

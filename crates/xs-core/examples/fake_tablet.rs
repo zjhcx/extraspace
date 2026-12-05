@@ -44,11 +44,13 @@ async fn main() -> anyhow::Result<()> {
     let control = TcpListener::bind(("127.0.0.1", ports::CONTROL)).await?;
     let video = TcpListener::bind(("127.0.0.1", ports::VIDEO)).await?;
     let camera = TcpListener::bind(("127.0.0.1", ports::CAMERA)).await?;
+    let power = TcpListener::bind(("127.0.0.1", ports::POWER)).await?;
     println!(
-        "simulated tablet listening on {}/{}/{}",
+        "simulated tablet listening on {}/{}/{}/{}",
         ports::CONTROL,
         ports::VIDEO,
-        ports::CAMERA
+        ports::CAMERA,
+        ports::POWER,
     );
 
     std::env::set_var(xs_transport::FAKE_TABLET_ENV, "1");
@@ -108,7 +110,8 @@ async fn main() -> anyhow::Result<()> {
     let (video_sock, _) = video.accept().await?;
     let (video_rx, _video_tx) = video_sock.into_split();
     let mut video_reader = FrameReader::new(video_rx);
-    let _ = camera.accept().await; // accepted so the host's connect completes
+    let _cam = camera.accept().await; // accepted so the host's connect completes
+    let _pow = power.accept().await; // keep independent power stream open
 
     let stats = std::sync::Arc::new(std::sync::Mutex::new(Counters::default()));
     let video_stats = std::sync::Arc::clone(&stats);

@@ -14,10 +14,13 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, error, warn};
 
 pub mod adaptive;
+pub mod power;
 mod session;
 
 pub use adaptive::{AdaptiveController, BitrateBounds, HealthSample};
+pub use power::PowerCoordinator;
 pub use session::{virtual_size_for, DisplayMode, SessionConfig};
+pub use xs_mutter::{AttachSide, MonitorPlacement};
 
 /// Events per second the tablet reports and the controller consumes.
 pub const STATS_HZ: u64 = 2;
@@ -41,6 +44,27 @@ pub enum Command {
     Shutdown,
 }
 
+/// Progress stages emitted while [`State::Connecting`] is active so front ends
+/// can localise them cleanly instead of matching English strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectStep {
+    LookingForTablet,
+    WaitingForHello,
+    CreatingDisplay,
+    StartingPipeline,
+}
+
+impl std::fmt::Display for ConnectStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LookingForTablet => f.write_str("Looking for your tablet…"),
+            Self::WaitingForHello => f.write_str("Waiting for the tablet to introduce itself…"),
+            Self::CreatingDisplay => f.write_str("Creating the display…"),
+            Self::StartingPipeline => f.write_str("Starting the video pipeline…"),
+        }
+    }
+}
+
 /// Where the engine currently is. Drives what the UI shows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum State {
@@ -53,8 +77,8 @@ pub enum State {
     /// and the fix is entirely in the user's hands.
     Unauthorized { device: String },
     /// Installing the companion app, forwarding ports, negotiating.
-    Connecting { step: String },
-    /// Running.
+    Connecting { step: ConnectStep },
+    /// Running (or paused in standby while locked/asleep with virtual display kept).
     Streaming {
         device: String,
         width: u32,
@@ -62,6 +86,7 @@ pub enum State {
         panel_width: u32,
         panel_height: u32,
         encoder: String,
+        paused: bool,
     },
     /// Stopped because of an error. Carries something the user can act on.
     Failed { message: String },
@@ -82,6 +107,9 @@ pub struct Stats {
 pub enum Event {
     State(State),
     Stats(Stats),
+    /// Emitted whenever the user moves or rotates the virtual monitor in GNOME
+    /// Settings -> Displays, so the front end can persist it immediately.
+    PlacementChanged(MonitorPlacement),
     /// Non-fatal; shown as a toast rather than replacing the whole view.
     Warning(String),
 }

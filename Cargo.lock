@@ -1498,6 +1498,8 @@ dependencies = [
  "xs-proto",
  "xs-transport",
  "xs-video",
+ "zbus",
+ "zvariant",
 ]
 
 [[package]]
@@ -1506,6 +1508,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures-util",
+ "serde",
  "thiserror",
  "tokio",
  "tracing",
@@ -1541,6 +1544,7 @@ name = "xs-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "gstreamer",
  "gtk4",
  "libadwaita",
@@ -1551,6 +1555,8 @@ dependencies = [
  "tracing-subscriber",
  "xs-camera",
  "xs-core",
+ "zbus",
+ "zvariant",
 ]
 
 [[package]]

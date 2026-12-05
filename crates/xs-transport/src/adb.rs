@@ -234,6 +234,31 @@ impl Adb {
         }
     }
 
+    /// Puts the tablet display to sleep (`KEYCODE_SLEEP` = 223). Bounded by a
+    /// short timeout so host suspend preparation is never delayed if USB is
+    /// already powering down.
+    pub async fn sleep_device(&self, serial: &str) {
+        let fut = self.run_on(serial, &["shell", "input", "keyevent", "223"]);
+        if let Err(e) = tokio::time::timeout(std::time::Duration::from_millis(1500), fut).await {
+            debug!(?e, "adb sleep keyevent timed out");
+        }
+    }
+
+    /// Wakes the tablet display (`KEYCODE_WAKEUP` = 224) and dismisses non-secure
+    /// swipe keyguards so `MirrorActivity` is immediately visible on host resume/unlock.
+    pub async fn wake_device(&self, serial: &str) {
+        let fut = self.run_on(
+            serial,
+            &[
+                "shell",
+                "input keyevent 224 && wm dismiss-keyguard >/dev/null 2>&1 || true",
+            ],
+        );
+        if let Err(e) = tokio::time::timeout(std::time::Duration::from_millis(1500), fut).await {
+            debug!(?e, "adb wake keyevent timed out");
+        }
+    }
+
     /// Device screen size in pixels, from `wm size`, as a fallback if the
     /// companion app has not reported it yet.
     pub async fn screen_size(&self, serial: &str) -> Result<Option<(u32, u32)>> {

@@ -19,13 +19,14 @@ object Protocol {
     const val MAGIC: Int = 0x41505358
     const val HEADER_LEN: Int = 20
     const val MAX_PAYLOAD: Int = 16 * 1024 * 1024
-    const val VERSION: Int = 1
+    const val VERSION: Int = 2
 
     object Channel {
         const val CONTROL: Byte = 0
         const val TOUCH: Byte = 1
         const val VIDEO_DOWN: Byte = 2
         const val CAMERA_UP: Byte = 3
+        const val POWER: Byte = 4
     }
 
     object Flags {
@@ -52,13 +53,34 @@ object Protocol {
         const val UP: Byte = 2
     }
 
+    object PowerKind {
+        const val STATE_SYNC: Byte = 0
+        const val HOST_LOCKED: Byte = 1
+        const val HOST_UNLOCKED: Byte = 2
+        const val HOST_SUSPEND: Byte = 3
+        const val HOST_RESUME: Byte = 4
+        const val TABLET_SLEEP: Byte = 5
+        const val TABLET_WAKE: Byte = 6
+        const val TABLET_LOCKED: Byte = 7
+        const val TABLET_UNLOCKED: Byte = 8
+    }
+
     /** Abstract socket names; must match `sockets` in `xs-transport`. */
     object Sockets {
         const val CONTROL = "extraspace-control"
         const val VIDEO = "extraspace-video"
         const val CAMERA = "extraspace-camera"
+        const val POWER = "extraspace-power"
     }
 }
+
+data class PowerEventData(
+    val unixTimeMs: Long,
+    val monotonicUs: Long,
+    val locked: Boolean,
+    val sleeping: Boolean,
+    val reason: String,
+)
 
 data class FrameHeader(
     val channel: Byte,

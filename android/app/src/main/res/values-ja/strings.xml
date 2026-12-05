@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Extraspace</string>
+    <string name="waiting_for_host">PC の接続を待っています…\n\nこの画面を開いたまま、デスクトップで Extraspace を起動してください。</string>
+    <string name="disconnected">切断されました: %1$s</string>
+    <string name="host_closed_connection">PC 側が接続を閉じました</string>
+    <string name="decoder_error">デコーダーエラー</string>
+    <string name="host_locked_status">PC がロック中 (%1$s)\n\nデスクトップのロックを解除すると再開します。</string>
+    <string name="host_sleeping_status">PC がスリープしました (%1$s)\n\nスリープに移行しています…</string>
+</resources>
