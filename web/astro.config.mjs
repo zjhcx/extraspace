@@ -16,6 +16,41 @@ export default defineConfig({
 				alt: 'Extraspace',
 			},
 			favicon: '/favicon.svg',
+			head: [
+				{
+					tag: 'script',
+					attrs: { type: 'application/ld+json' },
+					content: JSON.stringify({
+						'@context': 'https://schema.org',
+						'@type': 'SoftwareApplication',
+						name: 'Extraspace',
+						url: 'https://extraspace.zcx.app/',
+						description:
+							'Turn an Android tablet into a real second monitor for GNOME Wayland — over USB, with native multi-touch and virtual webcam passthrough.',
+						applicationCategory: 'UtilitiesApplication',
+						operatingSystem: 'Linux (GNOME 46+ Wayland), Android 11+',
+						softwareVersion: '0.1.0',
+						license: 'https://www.gnu.org/licenses/gpl-3.0.html',
+						codeRepository: 'https://github.com/zjhcx/extraspace',
+						downloadUrl: 'https://github.com/zjhcx/extraspace/releases',
+						isBasedOn: 'https://github.com/Tymonoman/extraspace',
+						sameAs: ['https://github.com/zjhcx/extraspace'],
+						featureList: [
+							'Native GNOME 46+ Wayland virtual monitor via mutter D-Bus APIs',
+							'Low-latency H.264 hardware encoding (VA-API) with automatic CPU fallback',
+							'USB (adb forward) transport with experimental LAN TCP fallback',
+							'Native multi-touch input forwarding from Android tablet to GNOME',
+							'Android tablet camera passthrough as a Linux virtual webcam (v4l2loopback)',
+							'Persistent monitor layout, logical scaling, system tray, and bidirectional power/lock sync',
+						],
+						offers: {
+							'@type': 'Offer',
+							price: '0',
+							priceCurrency: 'USD',
+						},
+					}),
+				},
+			],
 			defaultLocale: 'root',
 			locales: {
 				root: {
@@ -57,6 +92,11 @@ export default defineConfig({
 							label: '常见问题排查',
 							translations: { en: 'Troubleshooting' },
 							slug: 'guides/troubleshooting',
+						},
+						{
+							label: '与原版对比',
+							translations: { en: 'Upstream Comparison' },
+							slug: 'guides/comparison',
 						},
 					],
 				},

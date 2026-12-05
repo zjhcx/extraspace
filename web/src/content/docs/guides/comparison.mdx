@@ -1,0 +1,53 @@
+---
+title: 与 Tymonoman 原版对比
+description: 对比上游 Tymonoman/extraspace 原版与当前 zjhcx/extraspace 分支在硬件编码、低延迟管线、显示器布局持久化、电源同步、局域网回退与多语言等方面的差异。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+本项目（[`zjhcx/extraspace`](https://github.com/zjhcx/extraspace)）基于 [`Tymonoman/extraspace`](https://github.com/Tymonoman/extraspace)（提交 `b5bfd52`）持续开发演进。原版已经奠定了 GNOME Wayland 原生 mutter D-Bus 虚拟显示器、USB `adb` 四通道分离传输、多点触控回传与摄像头映射的核心架构；当前版本在此基础上，围绕**硬件加速与低延迟管线**、**桌面体验与状态持久化**、**无线回退**以及**多语言与文档**做了大量扩展。
+
+<Aside type="note">
+两个版本均采用 **GPL-3.0-or-later** 开源协议，并保留了相同的 Android 应用包名（`io.github.tymonoman.extraspace`）与主体工作区结构。由于当前版本在通信协议中新增了控制消息、电源同步与无线发现机制，主机端与 Android 配套 APK 需要配对使用（主机端通过 USB 连接时会自动静默升级 APK）。
+</Aside>
+
+## 核心特性对比一览
+
+| 维度 | Tymonoman 原版 (`b5bfd52`) | 当前版本 (`zjhcx/extraspace`) |
+| --- | --- | --- |
+| **视频编码器** | 以软件编码（`x264enc` / `openh264enc`）为主 | 优先启用 **`gst-plugin-va` 硬件编码**（`vah264enc` / `vah264lpenc` + `vapostproc` VAMemory 零拷贝），不可用时自动回退 CPU |
+| **摄像头解码** | 软件解码 | 优先使用 VA-API **`vah264dec`** 硬件解码并支持自动回退 |
+| **低延迟与抗丢帧** | 基础推流与空闲保活关键帧 | 新增 **H.264 SPS VUI 零重排改写**、帧内刷新（Intra Refresh）、最新帧覆盖（Latest-frame Overwrite）与 **RFI 快速恢复**；修复无 `KEY_LOW_LATENCY` 的 OMX 解码器崩溃 |
+| **默认分辨率与缩放** | 固定默认模式 | 默认按平板 **1.0x 原生面板尺寸**创建虚拟显示器，针对 GNOME 46–49 固定 PipeWire caps 协商，并支持自定义逻辑缩放比例 |
+| **显示器布局记忆** | 每次重连需重新在 GNOME 设置中摆放位置 | **DisplayConfig 布局持久化**：自动记忆虚拟显示器位置、缩放与排列，重连后自动恢复（可在设置中开关） |
+| **传输方式** | 仅 USB (`adb forward`) | USB (`adb forward`) 为主，新增**实验性局域网 TCP 回退**（支持局域网自动发现与自动切换） |
+| **系统托盘与后台运行** | 仅主窗口 | 新增 **AppIndicator / SNI 系统托盘**支持，可最小化到后台常驻并快速控制推流与退出 |
+| **双向电源与锁屏同步** | 无 | 支持主机锁屏/休眠时联动熄灭平板屏幕（通过 Android Device Admin / `SleepAdminReceiver`），并在 GNOME 锁屏抑制恢复后自动重建 mutter 会话；提供自动休眠开关 |
+| **功能开关控制** | 固定开启 | 新增「扩展屏 / 设置」双标签页界面，提供**布局记忆、触控回传、自动休眠、实验性 TCP 回退**等独立开关 |
+| **多语言支持 (i18n)** | 仅英文 | 主机端 GTK4 界面与 Android 端均支持 **English、简体中文、繁體中文（台灣/香港）、日本語** |
+| **文档与部署** | 英文 README | 新增中文 `README.zh.md` 与中英双语在线文档站（支持全文搜索、Sitemap 与 `llms.txt`） |
+
+## 重点改进详解
+
+### 1. 硬件编码与零重排低延迟管线
+- **VA-API 优先策略**：优先选用真正遵守 CBR/VBR 码率控制的 `gst-plugin-va`（`vah264enc` / `vah264lpenc` + `vapostproc`），同时对平板摄像头流使用 `vah264dec` 硬件解码，显著降低主机 CPU 占用。
+- **Android 解码兼容性**：针对部分不支持 `KEY_LOW_LATENCY` 的 Android OMX 硬解器实现了分级零重排配置，并在主机端通过 H.264 SPS VUI 改写器强制声明零重排缓冲，消除解码器内部帧缓冲带来的延迟或初始化崩溃。
+- **传输吞吐优化**：采用零拷贝 GStreamer Buffer 映射、向量化写入（vectored writes）、缓冲读取以及脱离 UI 线程的触控事件批处理。
+
+### 2. GNOME 桌面深度集成
+- **显示器位置记忆**：通过 `xs-mutter` 的布局管理模块（`layout.rs`）读写 GNOME `DisplayConfig`，插拔数据线或重启会话后无需每次手动拖动副屏位置。
+- **锁屏恢复与双向电源联动**：监听 GNOME 会话锁屏与电源状态；主机锁屏时自动让平板熄屏省电，解锁后若 mutter 虚拟显示器会话因锁屏抑制中断，会自动重建会话并恢复画面。
+- **系统托盘常驻**：集成系统托盘图标与菜单，减少桌面任务栏占用。
+
+### 3. 实验性局域网 TCP 回退
+- 在通过 USB 完成首次 APK 自动安装后，若在设置中开启实验性 TCP 回退，主机与平板可通过局域网自动发现并建立 TCP 通道，在未插 USB 数据线时也能临时作为无线副屏使用。
+
+### 4. 界面、多语言与生态完善
+- 重构主机端 UI 为「扩展屏」与「设置」双标签页（支持快捷键 `Ctrl+,`），集中管理各项行为开关与实时遥测信息。
+- 主机端与 Android 端全面接入多语言（简中、繁中、日文、英文）。
+- 升级 CI 工作流中的 `android-actions/setup-android` 至 v4，并新增本双语文档站点。
+
+## 如何选择
+
+- 如果你希望体验**更低 CPU 占用（VA-API 硬件加速）、更稳的 Android 解码兼容、显示器位置自动记忆、系统托盘、锁屏联动、中文界面或无线 TCP 回退**，推荐直接使用当前版本（[`zjhcx/extraspace`](https://github.com/zjhcx/extraspace)）。
+- 如果你想查阅最初的极简参考实现或向上游提交硬件兼容性报告，也可以访问原版仓库 [`Tymonoman/extraspace`](https://github.com/Tymonoman/extraspace)。
