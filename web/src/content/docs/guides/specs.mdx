@@ -1,0 +1,132 @@
+---
+title: 指标、要求与环境
+description: Extraspace 的实测延迟与性能指标、主机与平板系统要求、运行与构建依赖清单以及已验证的硬件测试环境。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+本页汇总 Extraspace 的**实测性能指标**、**软硬件系统要求**、**运行与构建依赖**以及**已端到端验证的测试环境**，方便在安装或二次开发前快速评估兼容性。
+
+## 实测性能指标
+
+### 真实硬件端到端指标
+
+以下数据在实机 USB 直连环境下测得（当前分支实测：Ubuntu 24.04.5 LTS / GNOME Shell 46.0 + TALIH-PD1 / Android 16；上游参考实测：GNOME Shell 50.3 + Telekom T Tablet / Android 15）：
+
+| 指标项 | 实测结果 | 说明 |
+| --- | --- | --- |
+| **启动到首帧显示** | **47 ms** | 从开始推流到平板渲染出第一帧的时间 |
+| **USB 往返延迟（RTT）** | **~1 ms** | 通过 `adb forward` 独立控制通道测得 |
+| **解码器输入队列深度** | **常驻 0** | 零重排 SPS VUI 改写 + 最新帧覆盖，无缓冲积压 |
+| **默认分辨率** | **平板原生 1:1 面板尺寸** | 例如 2176×1600 / 2000×1200（`1×` 缩放），支持 `1.25×`–`2×` 逻辑缩放 |
+| **码率控制与丢帧恢复** | **自适应码率 + RFI** | 渐进式帧内刷新（Rolling Intra Refresh）与单 RTT 参考帧失效恢复 |
+| **虚拟摄像头输出** | **1920×1080** | 映射为 `/dev/video10`（`Extraspace Tablet Camera`），兼容所有 V4L2 应用 |
+| **主机编码负载** | **GPU 硬件优先** | VA-API（`vah264enc` / `vah264lpenc`）零拷贝硬件编码；回退 CPU（`x264enc` / `openh264enc`）时约占用 1 个 CPU 核心 |
+
+### 逻辑缩放与虚拟分辨率参考（以 2000×1200 平板为例）
+
+更高的逻辑缩放会创建更小分辨率的虚拟显示器并由平板端缩放，可同步降低编码像素量与带宽占用：
+
+| 逻辑缩放 | 创建的虚拟显示器分辨率 | 显示效果 |
+| --- | --- | --- |
+| **1×**（默认） | 2000 × 1200 | 原生 1:1 点对点，最锐利 |
+| 1.25× | 1600 × 960 | UI 略微放大，清晰 |
+| 1.5× | 1332 × 800 | UI 较大，略微柔和 |
+| 1.75× | 1142 × 686 | 大号 UI |
+| 2× | 1000 × 600 | 大号字体，明显偏柔和 |
+
+### 无平板模拟流水线基准
+
+运行 `cargo run -p xs-core --example fake_tablet` 可在无 Android 设备的情况下验证主机端完整流水线（会话编排、握手、虚拟显示器创建、PipeWire 采集、H.264 编码、Socket 分帧、触控注入与自适应码率上探）：
+
+- 模拟平板分辨率：`2000×1200`（VA-API H.264 硬件编码）
+- 启动首帧：`~152 ms`
+- 自适应码率上探示例：`7393 kbps → 8393 kbps`
+- 覆盖指标：连续视频帧、关键帧、20 次心跳应答、21 次触控事件注入（不含 Android `MediaCodec` 解码与 USB 物理层）
+
+---
+
+## 系统与硬件要求
+
+### 主机端（Linux）
+
+| 项目 | 要求 |
+| --- | --- |
+| **桌面环境** | **GNOME 46 及以上版本（Wayland 会话）** |
+| **混成器限制** | 必须为 GNOME `mutter`（依赖 `org.gnome.Mutter.ScreenCast` 与 `org.gnome.Mutter.RemoteDesktop` D-Bus 接口），**不支持 X11、KDE Plasma、Sway、Hyprland 等其他混成器** |
+| **GNOME 版本差异** | **GNOME 50+** 支持直接通过 D-Bus `RecordVirtual` 的 `modes` 锁定分辨率；**GNOME 46–49** 通过 PipeWire caps 协商固定分辨率 |
+| **显卡与编码器** | **任意显卡**。存在支持码率控制的 VA-API 驱动（AMD / Intel 上的 `gst-plugin-va`：`vah264enc` / `vah264lpenc` / `vah264dec`）时自动启用 GPU 硬件编解码；否则自动回退至 CPU 编码（`x264enc` 或 `openh264enc`） |
+| **系统托盘（可选）** | 若需「最小化到托盘 / `--tray` 后台运行」，需桌面存在 `StatusNotifierWatcher` 托盘宿主（如 GNOME AppIndicator 扩展） |
+
+<Aside type="note">
+Extraspace 会主动跳过 `vulkanh264enc`，因为实测其会静默忽略 CBR 码率配置，无法用于自适应推流。
+</Aside>
+
+### 平板端（Android）
+
+| 项目 | 要求 |
+| --- | --- |
+| **系统版本** | **Android 11+（API 30 及以上）** |
+| **解码器支持** | 硬件 `MediaCodec` H.264 解码；对不支持 `KEY_LOW_LATENCY` 的 OMX 解码器通过分级零重排配置与主机端 SPS VUI 改写兼容 |
+| **权限与调试** | 首次需开启 **开发者选项 → USB 调试** 并授权主机；主机端会通过 USB 自动安装并在后续连接时静默升级配套 APK。若启用「锁屏自动熄屏」，会通过 Android Device Admin（`SleepAdminReceiver`）控制熄屏 |
+
+### 连接与网络要求
+
+- **默认 USB 直连**：需要一根确认**支持数据传输**的 USB 数据线（请勿使用仅充电线）。无需网络、无需云服务、无需账号。
+- **实验性局域网 TCP 回退（可选）**：首次经 USB 安装配套 APK 后，可在设置中开启；主机与平板位于同一局域网时通过 UDP 自动发现或手动填写 IP，使用 TCP 端口 `27183–27186` 传输。
+
+---
+
+## 运行与构建环境清单
+
+### 运行时依赖（以 Fedora / RPM 发行版为例）
+
+执行 `./scripts/setup.sh` 会自动检查并安装以下依赖（这是整个流程中唯一需要 `sudo` 的步骤）：
+
+| 类别 | 软件包 / 模块 | 用途 |
+| --- | --- | --- |
+| **GStreamer 管线** | `gstreamer1-plugins-base`、`gstreamer1-plugins-good`、`gstreamer1-plugins-bad-free` | 画面处理、VA-API 硬件编解码、H.264 解析 |
+| **PipeWire 接入** | `pipewire-gstreamer` | 从 mutter ScreenCast PipeWire 流采集虚拟显示器画面 |
+| **软件编码增强（可选）** | `gstreamer1-plugins-ugly`（RPM Fusion） | 提供速度更快、画质更好的 `x264enc` CPU 回退编码器 |
+| **USB 传输** | `android-tools`（`adb`） | 设备检测、四通道端口转发与 APK 自动安装/升级 |
+| **虚拟摄像头** | `v4l2loopback` 内核模块 | 持久化创建 `/dev/video10`（标签：`Extraspace Tablet Camera`） |
+
+### 从源码构建依赖
+
+| 端 | 依赖项 |
+| --- | --- |
+| **主机端（Rust）** | Rust **1.85+**（Edition 2021）、`gcc`、`pkgconf-pkg-config`、`gstreamer1-devel`、`gstreamer1-plugins-base-devel`、`gtk4-devel`、`libadwaita-devel` |
+| **平板端（Android）** | JDK + Android SDK（通过 `cd android && ./gradlew assembleRelease` 构建，或直接从 GitHub Releases 下载预构建 APK） |
+
+### 端口与系统资源占用
+
+| 资源 | 标识 / 范围 | 用途 |
+| --- | --- | --- |
+| **控制通道** | TCP `27183` | 握手、心跳、自适应码率反馈与多点触控事件 |
+| **视频通道** | TCP `27184` | 主机 → 平板 H.264 虚拟显示器视频流 |
+| **摄像头通道** | TCP `27185` | 平板 → 主机 H.264 摄像头视频流 |
+| **电源协同通道** | TCP `27186` | 双向锁屏、休眠与唤醒状态同步 |
+| **虚拟摄像头设备** | `/dev/video10` | V4L2 虚拟设备，仅在推流运行时对外暴露 |
+
+你可以随时运行只读自检命令确认当前主机环境状态（无需 root 权限）：
+
+```bash
+./scripts/setup.sh --check
+```
+
+---
+
+## 已验证的测试环境
+
+目前已完成端到端实测的真实硬件环境如下：
+
+| 环境 | 主机系统与桌面 | 显卡 | 平板设备与系统 | 面板分辨率 | 连接方式 |
+| --- | --- | --- | --- | --- | --- |
+| **当前分支实测** | Ubuntu 24.04.5 LTS / GNOME Shell **46.0**（Wayland） | AMD GPU（VA-API） | TALIH-PD1（**Android 16 / API 36**） | 2176×1600 | USB（`adb forward`）与实验性局域网 TCP |
+| **上游参考实测** | GNOME Shell **50.3**（Wayland） | — | Telekom T Tablet（Wingtech，**Android 15**） | 2000×1200 | USB（`adb forward`） |
+
+已验证功能范围包括：虚拟显示器创建与布局持久化、VA-API 硬件编码、零重排 `MediaCodec` 解码、多点触控、1080p 虚拟摄像头、双向锁屏/休眠同步、系统托盘与实验性局域网 TCP 回退。
+
+<Aside type="tip">
+如果你在其他 Linux 发行版、GNOME 46–50 版本或不同品牌的 Android 平板上运行了 Extraspace（无论是否遇到问题），欢迎提交一份两分钟即可完成的 [硬件兼容性报告](https://github.com/zjhcx/extraspace/issues/new?template=hardware_report.yml)，帮助完善支持矩阵。
+</Aside>

@@ -1,0 +1,132 @@
+---
+title: Metrics, Requirements & Environment
+description: Measured latency and performance metrics, host and tablet system requirements, runtime and build dependencies, and verified hardware environments for Extraspace.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+This page summarizes Extraspace's **measured performance metrics**, **system and hardware requirements**, **runtime and build dependencies**, and **verified test environments**.
+
+## Measured Performance Metrics
+
+### Real Hardware End-to-End Benchmarks
+
+Measured over a direct USB connection on real hardware (current fork verified on Ubuntu 24.04.5 LTS / GNOME Shell 46.0 + TALIH-PD1 / Android 16; upstream reference on GNOME Shell 50.3 + Telekom T Tablet / Android 15):
+
+| Metric | Measured Result | Notes |
+| --- | --- | --- |
+| **Time to first frame** | **47 ms** | From stream start to first rendered frame on the tablet |
+| **USB round-trip latency (RTT)** | **~1 ms** | Measured on the dedicated `adb forward` control channel |
+| **Decoder input queue** | **Steady at 0** | Zero-reorder SPS VUI rewriting + latest-frame overwrite prevents buffering buildup |
+| **Default resolution** | **1:1 native tablet panel** | e.g., 2176×1600 / 2000×1200 at `1×` scale, with configurable `1.25×`–`2×` logical scaling |
+| **Bitrate & packet recovery** | **Adaptive bitrate + RFI** | Rolling intra refresh + single-RTT Reference Frame Invalidation (RFI) |
+| **Virtual webcam output** | **1920×1080** | Exposed as `/dev/video10` (`Extraspace Tablet Camera`) for any V4L2 app |
+| **Host encoding overhead** | **GPU hardware preferred** | Zero-copy VA-API (`vah264enc` / `vah264lpenc`); CPU fallback (`x264enc` / `openh264enc`) uses roughly one CPU core |
+
+### Logical Scale vs. Virtual Resolution (2000×1200 Tablet Example)
+
+Higher logical scaling creates a smaller virtual monitor that the tablet upscales, reducing both encoded pixel count and bandwidth:
+
+| Scale | Virtual Monitor Created | Visual Result |
+| --- | --- | --- |
+| **1×** (default) | 2000 × 1200 | Native 1:1 panel resolution, pin-sharp |
+| 1.25× | 1600 × 960 | Slightly larger UI, crisp |
+| 1.5× | 1332 × 800 | Larger UI, slightly softer |
+| 1.75× | 1142 × 686 | Large UI |
+| 2× | 1000 × 600 | Large text, noticeably soft |
+
+### Simulated Tablet Pipeline Benchmark
+
+Running `cargo run -p xs-core --example fake_tablet` exercises the entire host pipeline on one machine without an Android device (session orchestration, handshake, virtual monitor creation, PipeWire capture, H.264 encode, socket framing, touch injection, and adaptive bitrate probing):
+
+- Simulated panel: `2000×1200` via VA-API H.264 (hardware)
+- First video frame: `~152 ms` after start
+- Adaptive bitrate probe example: `7393 kbps → 8393 kbps`
+- Verified signals: continuous video frames, keyframes, 20 pings answered, 21 touch events injected (excludes Android `MediaCodec` decode and physical USB)
+
+---
+
+## System & Hardware Requirements
+
+### Host Computer (Linux)
+
+| Item | Requirement |
+| --- | --- |
+| **Desktop environment** | **GNOME 46 or newer (Wayland session)** |
+| **Compositor requirement** | Must run GNOME `mutter` (relies on `org.gnome.Mutter.ScreenCast` and `org.gnome.Mutter.RemoteDesktop` D-Bus APIs). **Not supported on X11, KDE Plasma, Sway, Hyprland, or other compositors.** |
+| **GNOME version behavior** | **GNOME 50+** pins the virtual monitor mode directly via D-Bus `RecordVirtual` `modes`; **GNOME 46–49** pins resolution via PipeWire caps negotiation |
+| **GPU & encoder** | **Any GPU**. Automatically uses VA-API hardware encode/decode (`gst-plugin-va`: `vah264enc`, `vah264lpenc`, `vah264dec`) on AMD / Intel when available; otherwise falls back to CPU encoding (`x264enc` or `openh264enc`) |
+| **System tray (optional)** | Keeping the app running in the tray (`--tray`) requires a `StatusNotifierWatcher` tray host (such as the GNOME AppIndicator extension) |
+
+<Aside type="note">
+Extraspace intentionally skips `vulkanh264enc` because it silently ignores CBR bitrate settings in practice and cannot be used for adaptive streaming.
+</Aside>
+
+### Tablet (Android)
+
+| Item | Requirement |
+| --- | --- |
+| **OS version** | **Android 11+ (API 30 or newer)** |
+| **Video decoder** | Hardware `MediaCodec` H.264 decoder; OMX decoders without `KEY_LOW_LATENCY` are supported via tiered zero-reorder configuration and host-side SPS VUI rewriting |
+| **Permissions & debugging** | **Developer options → USB debugging** enabled and host authorized once. The host installs and silently upgrades the companion APK over USB automatically. Optional host-lock auto-sleep uses Android Device Admin (`SleepAdminReceiver`) |
+
+### Connectivity
+
+- **USB cable (default)**: A **data-capable USB cable** (not charge-only). No network, no cloud, no account required.
+- **Experimental LAN TCP fallback (optional)**: Once the APK is installed over USB, can be enabled in Settings to connect over the same local network via UDP auto-discovery or manual IP on TCP ports `27183–27186`.
+
+---
+
+## Runtime & Build Environment
+
+### Runtime Dependencies (Fedora / RPM Reference)
+
+Running `./scripts/setup.sh` checks and installs the required packages (the only step that requires `sudo`):
+
+| Category | Packages / Modules | Purpose |
+| --- | --- | --- |
+| **GStreamer pipeline** | `gstreamer1-plugins-base`, `gstreamer1-plugins-good`, `gstreamer1-plugins-bad-free` | Frame conversion, VA-API hardware encode/decode, H.264 parsing |
+| **PipeWire capture** | `pipewire-gstreamer` | Captures mutter ScreenCast virtual monitor streams |
+| **Faster CPU fallback (optional)** | `gstreamer1-plugins-ugly` (RPM Fusion) | Provides `x264enc` for higher-quality, lower-CPU software fallback |
+| **USB transport** | `android-tools` (`adb`) | Device discovery, 4-channel port forwarding, APK auto-push/upgrade |
+| **Virtual webcam** | `v4l2loopback` kernel module | Creates persistent `/dev/video10` (`Extraspace Tablet Camera`) |
+
+### Build-from-Source Dependencies
+
+| Target | Requirements |
+| --- | --- |
+| **Host (Rust)** | Rust **1.85+** (Edition 2021), `gcc`, `pkgconf-pkg-config`, `gstreamer1-devel`, `gstreamer1-plugins-base-devel`, `gtk4-devel`, `libadwaita-devel` |
+| **Tablet (Android)** | JDK + Android SDK (`cd android && ./gradlew assembleRelease`), or download the prebuilt APK from GitHub Releases |
+
+### Ports & System Devices
+
+| Resource | Port / Path | Purpose |
+| --- | --- | --- |
+| **Control channel** | TCP `27183` | Handshake, heartbeat pings, adaptive bitrate feedback, multi-touch events |
+| **Video channel** | TCP `27184` | Host → Tablet H.264 virtual monitor stream |
+| **Camera channel** | TCP `27185` | Tablet → Host H.264 camera stream |
+| **Power channel** | TCP `27186` | Bidirectional lock, sleep, and wake coordination |
+| **Virtual webcam device** | `/dev/video10` | V4L2 device exposed only while Extraspace is actively running |
+
+Inspect your host environment without making any changes (no root required):
+
+```bash
+./scripts/setup.sh --check
+```
+
+---
+
+## Verified Test Environments
+
+End-to-end verified real hardware environments:
+
+| Environment | Host OS & Desktop | GPU | Tablet & OS | Panel Resolution | Transport |
+| --- | --- | --- | --- | --- | --- |
+| **Current fork verified** | Ubuntu 24.04.5 LTS / GNOME Shell **46.0** (Wayland) | AMD GPU (VA-API) | TALIH-PD1 (**Android 16 / API 36**) | 2176×1600 | USB (`adb forward`) & experimental LAN TCP |
+| **Upstream reference** | GNOME Shell **50.3** (Wayland) | — | Telekom T Tablet (Wingtech, **Android 15**) | 2000×1200 | USB (`adb forward`) |
+
+Verified scope: virtual monitor creation & layout persistence, VA-API hardware encoding, zero-reorder `MediaCodec` decoding, multi-touch input, 1080p virtual webcam, bidirectional lock/sleep sync, system tray, and experimental LAN TCP fallback.
+
+<Aside type="tip">
+If you run Extraspace on another Linux distribution, GNOME 46–50 version, or Android tablet model, a two-minute [hardware report](https://github.com/zjhcx/extraspace/issues/new?template=hardware_report.yml) is the most helpful contribution you can make.
+</Aside>

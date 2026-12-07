@@ -85,6 +85,11 @@ export default defineConfig({
 							slug: 'guides/getting-started',
 						},
 						{
+							label: '指标、要求与环境',
+							translations: { en: 'Metrics & Requirements' },
+							slug: 'guides/specs',
+						},
+						{
 							label: '功能与设置',
 							translations: { en: 'Usage & Settings' },
 							slug: 'guides/usage',
