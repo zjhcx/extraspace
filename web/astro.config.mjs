@@ -1,5 +1,6 @@
 // @ts-check
 import { defineConfig } from 'astro/config';
+import sitemap from '@astrojs/sitemap';
 import starlight from '@astrojs/starlight';
 import starlightLlmsTxt from 'starlight-llms-txt';
 
@@ -29,7 +30,7 @@ export default defineConfig({
 							'Turn an Android tablet into a real second monitor for GNOME Wayland — over USB, with native multi-touch and virtual webcam passthrough.',
 						applicationCategory: 'UtilitiesApplication',
 						operatingSystem: 'Linux (GNOME 46+ Wayland), Android 11+',
-						softwareVersion: '0.1.0',
+						softwareVersion: 'v0.0.3-beta',
 						license: 'https://www.gnu.org/licenses/gpl-3.0.html',
 						codeRepository: 'https://github.com/zjhcx/extraspace',
 						downloadUrl: 'https://github.com/zjhcx/extraspace/releases',
@@ -133,6 +134,15 @@ export default defineConfig({
 					],
 				},
 			],
+		}),
+		sitemap({
+			i18n: {
+				defaultLocale: 'root',
+				locales: {
+					root: 'zh-CN',
+					en: 'en',
+				},
+			},
 		}),
 	],
 });
